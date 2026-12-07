@@ -193,9 +193,13 @@ def main():
         if pos.returncode:
             red_exit('find_span 索引：正对照没过', pos)
         print('find_span 索引 正对照：', pos.stdout.strip().splitlines()[-1], flush=True)
-        for i, (name, edits, want) in enumerate(dirty_mutations):
-            expect_red(name, run_dirty('m%d' % i, mutate(dirty_src, edits, name)), want)
-            done += 1
+        print('【负对照开始】', flush=True)
+        try:
+            for i, (name, edits, want) in enumerate(dirty_mutations):
+                expect_red(name, run_dirty('m%d' % i, mutate(dirty_src, edits, name)), want)
+                done += 1
+        finally:
+            print('【负对照结束】', flush=True)
     if only != 'dirty':
         entry_src = (ROOT / ENTRY).read_text(encoding='utf-8')
         pool_build_others()
@@ -203,9 +207,13 @@ def main():
         if ppos.returncode:
             red_exit('池查找备忘：正对照没过', ppos)
         print('池查找备忘 正对照：', [l for l in ppos.stdout.splitlines() if '项检查' in l][-1:], flush=True)
-        for i, (name, edits, want) in enumerate(pool_mutations):
-            expect_red(name, run_pool('m%d' % i, mutate(entry_src, edits, name)), want)
-            done += 1
+        print('【负对照开始】', flush=True)
+        try:
+            for i, (name, edits, want) in enumerate(pool_mutations):
+                expect_red(name, run_pool('m%d' % i, mutate(entry_src, edits, name)), want)
+                done += 1
+        finally:
+            print('【负对照结束】', flush=True)
     what = '取范围索引' if only == 'dirty' else '池查找备忘' if only == 'pool' else '取范围索引与池查找备忘'
     print('PASS: %s共 %d 个变异体全部被单测拦住' % (what, done))
 
