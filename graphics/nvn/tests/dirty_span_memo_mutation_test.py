@@ -103,7 +103,9 @@ pool_mutations = [
      [('if (addr - m->a > m->n || len > m->n - (addr - m->a)) continue;', '/* 变异：不判装不装得下 */')],
      ('pm_check(B + 0xf80, 0x100)',    # 越过 P0 尾
       'pm_check(B + 0x1800, 0x10)')),  # P0 与 P1 之间的空隙：候选是 P0、装不下；两条都是「候选是它但装不下」
-    ('池备忘给错长度', [('if (size) *size = m->n;', 'if (size) *size = m->n + 1;')], 'pm_check(B + 0x800, 0x100)'),
+    ('池备忘给错长度', [('        t->mru = i; t->hits++;\n        t->l2[pool_l2_slot(addr)] = *m;   // 这次命中的池也写进前置直接映射：下一次同址 1 次探测就返回\n        if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;\n        if (size) *size = m->n;', '        t->mru = i; t->hits++;\n        t->l2[pool_l2_slot(addr)] = *m;   // 这次命中的池也写进前置直接映射：下一次同址 1 次探测就返回\n        if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;\n        if (size) *size = m->n + 1;')], 'pm_check(B + 0x800, 0x100)'),
+    ('前置直接映射被撤掉', [('    if (d->epoch == ep && addr >= d->lo && addr < d->lim &&', '    if (0 && d->epoch == ep && addr >= d->lo && addr < d->lim &&')],
+     'rp_pool_l2_hits() == l2_warm + 1'),
     ('池备忘关着也查', [('if (!on) return 0;', '/* 变异：关着也查 */')], 'pm_hits() == hz && pm_lookups() == lz'),
     ('快路不看可答区间', [('if (addr < lo || addr >= lim) return 0;   // outside the answer interval: the locked search decides', 'if (0 && (addr < lo || addr >= lim)) return 0;   // 变异：不看区间')],
      'rp_pool_find(B + SMALL_OFF + 0x20, 0x40'),

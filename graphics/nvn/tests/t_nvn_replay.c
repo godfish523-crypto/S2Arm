@@ -1373,6 +1373,37 @@ static void t_prog_read_mask(void) {
     CHECK(p.read_mask[3][0] == 0 && p.read_mask[3][1] == 0 && p.read_mask[4][0] == 0 && p.read_mask[4][1] == 0);
 }
 
+// 前置直接映射备忘（rp_entry.c pool_tls.l2）：16 格 MRU 之前先 1 次探测，命中不再扫 MRU。
+// 填池的散列格刻意避开目标池那一格（同格会被覆盖，测的就不是前置命中了）。
+static unsigned pool_l2_slot_test(uint64_t a) { return (unsigned)(((a >> 12) * UINT64_C(0x9E3779B97F4A7C15)) >> 55) & 511u; }
+static void t_pool_l2_memo(void) {
+    extern uint64_t rp_pool_l2_hits(void);
+    static uint8_t arena[1 << 20];
+    const int n0 = rp_pool_count();
+    const uint64_t base = (uint64_t)(uintptr_t)arena;
+    const unsigned tgt = pool_l2_slot_test(base + 0x10);
+    uint64_t fill[24]; int nf = 0;
+    for (uint64_t off = 0x4000; off + 0x400 <= sizeof arena && nf < 20; off += 0x4000)
+        if (pool_l2_slot_test(base + off) != tgt) fill[nf++] = base + off;
+    CHECK(nf == 20);
+    nvn_be_pool_add(arena, 0x400);
+    for (int i = 0; i < nf; i++) nvn_be_pool_add((const void *)(uintptr_t)fill[i], 0x400);
+    const uint8_t *m = NULL; uint64_t n = 0;
+    CHECK(rp_pool_find(base + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == base && n == 0x400);   // 暖目标池（同时填前置直接映射）
+    CHECK(rp_pool_find(fill[0] + 8, 0x10, NULL, NULL) == 1);   // 只把全局单格换成别的池，目标仍在 16 格 MRU 里
+    const uint64_t l2_warm = rp_pool_l2_hits();
+    CHECK(rp_pool_find(base + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == base && n == 0x400);
+    CHECK(rp_pool_l2_hits() == l2_warm + 1);   // 前置直接映射先答（仍先扫 MRU 时这里红）
+    for (int i = 0; i < nf; i++) CHECK(rp_pool_find(fill[i] + 8, 0x10, NULL, NULL) == 1);                 // 挤掉 16 格 MRU
+    const uint64_t l2_0 = rp_pool_l2_hits();
+    m = NULL; n = 0;
+    CHECK(rp_pool_find(base + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == base && n == 0x400);
+    CHECK(rp_pool_l2_hits() > l2_0);   // 从第二级答出（L2 被撤掉 / 写坏时这里红）
+    for (int i = 0; i < nf; i++) nvn_be_pool_del((const void *)(uintptr_t)fill[i]);
+    nvn_be_pool_del(arena);
+    CHECK(rp_pool_count() == n0);
+}
+
 // ---------- 嵌套池：一个池的存储落在另一个池的区间里（#1345） ----------
 // 契约：命中的是「起点不超过地址、且真正覆盖 [addr, addr+len) 的池里起点最大的那个」。
 // 旧实现只取「起点不超过地址的最后一个池」，候选装不下就返回 0——大池会被区间内的小池遮蔽。
@@ -12465,6 +12496,7 @@ int main(int argc, char **argv) {
     t_sb_len_memo_noepoch();
 #endif
     t_prog_read_mask();
+    t_pool_l2_memo();
     t_pool_nested();
     t_tex_init_registers_only();
     t_alias();
