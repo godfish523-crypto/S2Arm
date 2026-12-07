@@ -74,6 +74,24 @@ static uint64_t thr_cpu_ns(void) { struct timespec ts; return clock_gettime(CLOC
 static _Atomic long g_sub_tid;   // 最近一次提交所在线程（上屏处比对是不是同一条线程）
 long rp_sub_tid(void) { return atomic_load_explicit(&g_sub_tid, memory_order_relaxed); }
 static uint64_t g_pf[RP_PERF_N];
+enum { PF_DIAG = 1, PF_HITCH = 2, PF_REPLAY = 4, PF_TOTAL = PF_DIAG | PF_REPLAY };
+static _Atomic unsigned g_pf_mode;
+
+// 属性只在提交 / 上屏边界读，热路径读一个已发布的掩码。帧回放单独持有采集许可。
+static void pf_set_mode(unsigned mask, unsigned bits) {
+    unsigned prev = atomic_load_explicit(&g_pf_mode, memory_order_relaxed);
+    for (;;) {
+        const unsigned next = (prev & ~mask) | bits;
+        if (prev == next || atomic_compare_exchange_weak_explicit(&g_pf_mode, &prev, next, memory_order_relaxed, memory_order_relaxed)) return;
+    }
+}
+int rp_perf_refresh(void) {
+    const unsigned mode = (nvn_plat_flag("nvk_diag", 0) ? PF_DIAG : 0)
+                        | (nvn_plat_flag("nvk_hitch_log", 0) ? PF_HITCH : 0);
+    pf_set_mode(PF_DIAG | PF_HITCH, mode);
+    return (mode & PF_DIAG) != 0;
+}
+void rp_perf_replay(int active) { pf_set_mode(PF_REPLAY, active ? PF_REPLAY : 0); }
 // 回放主线程省两样（开关 nvk_hot_cheap，缺省 0，每 4096 次重读，可局内切；真机取样 f2c-prof5 回放线程：rp_perf_add 自身 4.4–5.5%、
 //   线程局部变量经 TLS 描述符解析约 2%）：主线程 = 第一个进 exec_list 的线程，认定后不再换；只有它走下面两条近路，别的线程照旧。
 //   ① 分时计数：主线程记进单写者的累计数组 g_pf_own（读加写，不用原子加；只有它写，不丢），取数时按差值并进去。
@@ -103,9 +121,16 @@ void rp_perf_take(uint64_t out[RP_PERF_N]) {
         out[i] = __atomic_exchange_n(&g_pf[i], 0, __ATOMIC_ACQ_REL) + (own - g_pf_own_last[i]); g_pf_own_last[i] = own;
     }
 }
-static void pf_add(int i, uint64_t v) {
+static inline void pf_write(int i, uint64_t v) {
+#ifdef S2A_TEST_REPLAY_PERF
+    void rp_test_perf_write(void);
+    rp_test_perf_write();
+#endif
     if (rp_hot_own()) __atomic_store_n(&g_pf_own[i], __atomic_load_n(&g_pf_own[i], __ATOMIC_RELAXED) + v, __ATOMIC_RELAXED);   // 单写者：读加写不丢
     else __atomic_fetch_add(&g_pf[i], v, __ATOMIC_RELAXED);
+}
+static void pf_add(int i, uint64_t v) {
+    if (atomic_load_explicit(&g_pf_mode, memory_order_relaxed) & PF_TOTAL) pf_write(i, v);
 }
 
 // ---------- 逐帧分项账（长帧归因，开关 nvk_hitch_log） ----------
@@ -113,15 +138,9 @@ static void pf_add(int i, uint64_t v) {
 // 累计点就是 rp_perf_add 的同一批（见 fr_slot_of：绘制的九步 + 派发）。
 // 只投影「每笔绘制的每一步已经各记一次」的那几项，不在 OP_CALL 递归 / 通道 / 收尾这些嵌套层再做汇总——
 // 子步骤的时间已经记在各自的项里，再汇总一次就是重复统计（与 W1 帧级回放耗时同一条规矩）。
-// 开关是 nvk_hitch_log（与长帧行同一个值，进程内缓存一次）：关着时每次 rp_perf_add 只多一次缓存判断，
-// 不取时刻、不分配、不写。
+// 上屏与写方共用 nvk_hitch_log 的已发布状态，单独开启时只记帧级分项。
 static uint64_t g_fr_perf[RP_FR_N];
-static int g_fr_perf_state = -1;   // -1 = 开关还没读；0 = 关；1 = 开
-static int fr_perf_on(void) {
-    if (g_fr_perf_state < 0) g_fr_perf_state = nvn_plat_flag("nvk_hitch_log", 0) != 0;
-    return g_fr_perf_state;
-}
-int rp_fr_perf_on(void) { return fr_perf_on(); }
+int rp_fr_perf_on(void) { return (atomic_load_explicit(&g_pf_mode, memory_order_relaxed) & PF_HITCH) != 0; }
 void rp_fr_perf_take(uint64_t out[RP_FR_N]) {
     for (int i = 0; i < RP_FR_N; i++) out[i] = __atomic_exchange_n(&g_fr_perf[i], 0, __ATOMIC_RELAXED);
 }
@@ -146,7 +165,6 @@ static int fr_slot_of(int i) {
 // 这里不取时刻、不做任何汇总，只把同一个数抄进帧级槽；
 // 嵌套层（OP_CALL / 通道 / 收尾）不在这里重算——子步骤已经各记一次，再汇总就是重复统计。
 static void fr_perf_project(int i, uint64_t v) {
-    if (!fr_perf_on()) return;   // 开关关着：一次缓存判断，之后什么也不做
     int k = fr_slot_of(i);
     if (k >= 0) __atomic_fetch_add(&g_fr_perf[k], v, __ATOMIC_RELAXED);
 }
@@ -159,7 +177,11 @@ static void fr_perf_project(int i, uint64_t v) {
 // 弱链接[replay]：s2a_trace_count
 void nvn_vk_frame_log_fence_wait(uint64_t wait_ns) __attribute__((weak));
 static void fl_fence(uint64_t ns) { if (nvn_vk_frame_log_fence_wait) nvn_vk_frame_log_fence_wait(ns); }
-void rp_perf_add(int i, uint64_t v) { pf_add(i, v); fr_perf_project(i, v); }   // 5 秒窗口 + 帧级分项（后者只在 nvk_hitch_log 打开时记）
+void rp_perf_add(int i, uint64_t v) {
+    const unsigned mode = atomic_load_explicit(&g_pf_mode, memory_order_relaxed);
+    if (mode & PF_TOTAL) pf_write(i, v);
+    if (mode & PF_HITCH) fr_perf_project(i, v);
+}
 // GPU 忙时估算：每段完成时按完成顺序累计「显卡真正在跑」的区间（判 GPU 到底忙多久、是不是墙）。
 // busy += done_i - max(commit_i, done_{i-1})（第一段：done_0 - commit_0）。commit 在提交前取，done 在完成回调里取；
 // 完成回调线程与提交线程都碰 g_busy_last_done，用一把锁串起来（每段一次，量级可忽略）。
@@ -635,6 +657,7 @@ void rp_exec_reset(void) {   // 会话收尾：遮挡计数与条件渲染的账
 extern int rp_split_pass_draws;   // 下面 pass_split 一节
 static int g_split_pass_thr;       // 开关 nvk_split_pass：开提交时读一次（每笔绘制都要看，见 rp_pass_flags_refresh）
 void nvn_be_sub_begin(void) {
+    rp_perf_refresh();
     struct rp_rec *const R = rp_rec_cur;
     g_sub_begin_ns = now_ns();
     rp_tex_hold_begin();   // 同下一行：别的线程销毁贴图 / 池不当场放后端贴图（rp_res.c tex_handle_release）

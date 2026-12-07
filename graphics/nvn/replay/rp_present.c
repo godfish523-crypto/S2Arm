@@ -90,12 +90,14 @@ static void frame_gap_note(void) {
     if (d > 33333333ull) __atomic_fetch_add(&g_gap_over33, 1, __ATOMIC_RELAXED);
     // 长帧日志（缺省关，排查顿卡时开）：一次超过 80 毫秒就把上一帧的账打出来——回放花了多久、画了多少笔、提交几次，
     // 以及本帧回放各分项花在哪（分项账见 rp_exec.c「逐帧分项账」；每帧只取一次、取即清零）。
-    // 开关与逐帧分项账共用 rp_fr_perf_on() 缓存的那一个值（nvk_hitch_log）。
-    static int hl = -1;
+    // 开关与逐帧分项账共用。关闭后的第一帧也取走旧账，避免下一次开启带上旧帧。
+    static int was_hitch;
+    const int hitch = rp_fr_perf_on();
     uint64_t ex = 0, dr = 0, sb = 0; rp_frame_take(&ex, &dr, &sb);   // 每帧都取（不清账时相邻两帧会累加，读数会虚高）
-    if (hl < 0) hl = rp_fr_perf_on();
-    if (hl) {
-        uint64_t fr[RP_FR_N]; rp_fr_perf_take(fr);   // 本帧分项：与回放账同一个帧边界，每帧只取一次
+    uint64_t fr[RP_FR_N];
+    if (hitch || was_hitch) rp_fr_perf_take(fr);
+    was_hitch = hitch;
+    if (hitch) {
         fr[RP_FR_PLC] = plc_save_ns_frame();          // 管线缓存写盘：后端统计项的帧差分
         static int hms = -1; if (hms < 0) { hms = nvn_plat_flag("nvk_hitch_ms", 80); if (hms < 1) hms = 80; }   // 长帧日志的门槛（毫秒，缺省 80）：查 25–30 毫秒级的顿卡时调低
         if (d > (uint64_t)hms * 1000000ull) {
@@ -318,6 +320,7 @@ static uint64_t present_impl(const tex_t *t, double period_s, const int crop[4],
     static long n; RP_TC("s2a.frame", ++n); RP_TB("s2a:present"); uint64_t r = present_impl_(t, period_s, crop, accepted); RP_TE(); return r;
 }
 static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4], int *accepted) {   // period_s：交给回写暂存自动选择（nvn_gpu_land_auto_present）
+    const int perf_diag = rp_perf_refresh();
     rp_pool_stats_frame();   // 池统计（开关 pool_stats；关着每帧只读一次开关，回放与池查找路径不动）
     rp_tm_frame_end();   // 一帧结束：刚结束的是采样帧就记一帧，再定下一帧要不要逐步计时（分时抽样，#1103）
     pthread_mutex_lock(&g_pmu);
@@ -428,14 +431,32 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                 nvn_gpu_land_auto_present(now, acquire_ns, present_ns, rp_present_draw_count(),
                                           atomic_load_explicit(&g_tgt_itv, memory_order_relaxed), period_s);
             }
-            if (!t_last) t_last = now;
-            { const uint64_t cpu = tc_thread_cpu_ns(); if (cpu) rp_present_tc_note(now, cpu); }
-            rp_perf_add(rp_sub_tid() == (long)(uintptr_t)pthread_self() ? RP_PERF_SUB_TID_SAME : RP_PERF_SUB_TID_OTHER, 1);   // 三条时间线：最近一次提交是不是也在上屏这条线程上
-            fseg_frame(&g_fseg, now, atomic_load_explicit(&g_tgt_itv, memory_order_relaxed), atomic_load_explicit(&g_tgt_set_ns, memory_order_relaxed));
-            if (now - t_last >= 5000000000ull) {
+            static uint64_t t_status;
+            if (!t_status) t_status = now;
+            if (now - t_status >= 5000000000ull) {
                 if (nvn_vk_diag_report_window) nvn_vk_diag_report_window();
+                if (rp_shader_tally_window) rp_shader_tally_window();
+                char pb[1024];
+                if (rp_pipe_fail_summary(pb, sizeof pb)) nvn_plat_log(NVN_PLAT_LOG_INFO, "present", pb);
+                t_status = now;
+            }
+            if (perf_diag) {
+                if (!t_last) t_last = now;
+                const uint64_t cpu = tc_thread_cpu_ns(); if (cpu) rp_present_tc_note(now, cpu);
+                rp_perf_add(rp_sub_tid() == (long)(uintptr_t)pthread_self() ? RP_PERF_SUB_TID_SAME : RP_PERF_SUB_TID_OTHER, 1);
+                fseg_frame(&g_fseg, now, atomic_load_explicit(&g_tgt_itv, memory_order_relaxed), atomic_load_explicit(&g_tgt_set_ns, memory_order_relaxed));
+            } else {
+                if (t_last) {
+                    uint64_t discard[RP_PERF_N], tc[4];
+                    rp_perf_take(discard); rp_present_tc_take(tc);
+                    memset(&g_fseg, 0, sizeof g_fseg);
+                    t_last = 0;
+                }
+                n_last = g_n_shown + 1;
+                uint64_t skipped; rp_draw_stats(&d_last, &skipped);
+            }
+            if (perf_diag && now - t_last >= 5000000000ull) {
                 uint64_t pf[RP_PERF_N], nd = 0, nsk = 0; rp_perf_take(pf); rp_draw_stats(&nd, &nsk);
-                { char pb[1024]; if (rp_pipe_fail_summary(pb, sizeof pb)) nvn_plat_log(NVN_PLAT_LOG_INFO, "present", pb); }   // 图形管线失败分类：有新失败 / 新挡下的窗口才打
                 uint64_t fr = g_n_shown + 1 - n_last; double sec = (double)(now - t_last) / 1e9, f = fr ? (double)fr : 1.0;
                 const double fs = pf[RP_PERF_TM_FRAMES] ? (double)pf[RP_PERF_TM_FRAMES] : 1.0;   // 逐步计时那几项只在采样帧里计：按计时过的帧数求每帧值（#1103）
                 // b 也给下面「分时（通道，每帧）」用：那一行格式串就有 600 多字节、填数后最坏约 770，原来 768 时行尾的结束原因分账被截
@@ -463,7 +484,6 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                          (double)pf[RP_PERF_SUBMIT_NS] / 1e6 / f, (double)pf[RP_PERF_AR_GAP_NS] / 1e6 / f, (double)pf[RP_PERF_AR_OVL1_NS] / 1e6 / f,
                          (double)pf[RP_PERF_AR_OVL2_NS] / 1e6 / f, (double)pf[RP_PERF_WAIT_LATEST_N] / f);
                 nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b);
-                if (rp_shader_tally_window) rp_shader_tally_window();   // 「程序累计」随分时窗口打（有变化才打）：全靠预热建好的局里也读得到
                 {   // 上屏线程 CPU（见 rp_present_tc_note）：每样本 = 相邻两次上屏
                     uint64_t tc[4]; rp_present_tc_take(tc); const double tn = tc[2] ? (double)tc[2] : 1.0;
                     snprintf(b, sizeof b, "分时（上屏线程 CPU，每帧）：两次上屏之间墙钟 %.1f 毫秒、本线程 CPU %.1f 毫秒（占 %.0f%%）；同线程样本 %llu、跨线程样本 %llu（不计）",

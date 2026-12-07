@@ -269,10 +269,12 @@ void rp_frame_take(uint64_t *exec_ns, uint64_t *draws, uint64_t *subs);   // 取
 // 口径：取程序 / 顶点流与索引 / 取贴图视图 / 开通道 / 取管线 / 动态状态 / 绑定 / 后端绘制 / 收尾依次占一笔绘制的整段，
 // 派发是一次计算派发的整段；「后端取与设」「管线缓存写盘」嵌套在取管线里，只细分显示、不再加进合计。
 enum { RP_FR_PROG, RP_FR_PREP, RP_FR_TEX, RP_FR_PASS, RP_FR_PIPE, RP_FR_PGET, RP_FR_DYN, RP_FR_BIND, RP_FR_DRAW, RP_FR_TAIL, RP_FR_DISP, RP_FR_PLC, RP_FR_N };
-int rp_fr_perf_on(void);   // 开关（nvk_hitch_log，进程内缓存一次，与长帧日志同一个值）：关着时帧级分项不做任何累计
+int rp_fr_perf_on(void);   // nvk_hitch_log 的采集状态，与长帧日志共用
 void rp_fr_perf_take(uint64_t out[RP_FR_N]);   // [上屏] 取走本帧分项并清零；每帧只调一次（与 rp_frame_take 同一个帧边界）
 int rp_hitch_line(char *b, size_t n, uint64_t gap_ns, uint64_t exec_ns, uint64_t draws, uint64_t subs, const uint64_t fr[RP_FR_N]);   // 长帧行（见 rp_exec.c）
 uint64_t rp_sub_serial(void);   // 第几次提交（一次提交内可复用的暂存内容按它判）
+int rp_perf_refresh(void);   // 提交 / 上屏边界更新诊断与长帧开关，返回是否采集五秒窗口
+void rp_perf_replay(int active);   // 帧回放作用域，允许独立采集
 void rp_perf_take(uint64_t out[RP_PERF_N]);
 long rp_sub_tid(void);   // 最近一次提交所在线程（三条时间线：比对是不是上屏那条线程）
 void rp_draw_reset(void);

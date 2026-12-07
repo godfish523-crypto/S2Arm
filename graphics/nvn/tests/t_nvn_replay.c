@@ -88,9 +88,23 @@ void rp_test_scalar_lookup(int sampler) { if (g_count_scalar) g_scalar_lookup[sa
 static int g_flag_ds_none = -1;   // --ds-none 档设 1：开关 nvk_ds_none（鸿蒙产品缺省开；其余档取代码缺省 0，ds_none_on 进程内只读一次）
 static int g_flag_ts_true = -1;   // 用例设：开关 nvk_ts_true（-1 = 缺省，同代码缺省：开）
 static int g_test_idle_split, g_test_split_override = -1;
+static int g_perf_diag_flag = 1, g_perf_hitch_flag;
+#ifdef S2A_TEST_REPLAY_PERF
+static unsigned g_same_env_reads;
+static _Atomic unsigned g_perf_writes;
+static int g_perf_bind_flag = -1, g_perf_drv_flag = -1;
+void rp_test_same_env_read(void) { g_same_env_reads++; }
+void rp_test_perf_write(void) { atomic_fetch_add_explicit(&g_perf_writes, 1, memory_order_relaxed); }
+#endif
 int nvn_plat_flag(const char *name, int dflt) {
     if (g_test_split_override >= 0 && !strcmp(name, "nvk_split")) return g_test_split_override;
     if (g_test_idle_split && !strcmp(name, "nvk_split_idle")) return 1;
+    if (!strcmp(name, "nvk_diag")) return g_perf_diag_flag;
+    if (!strcmp(name, "nvk_hitch_log")) return g_perf_hitch_flag;
+#ifdef S2A_TEST_REPLAY_PERF
+    if (!strcmp(name, "nvk_bind_fast") && g_perf_bind_flag >= 0) return g_perf_bind_flag;
+    if (!strcmp(name, "nvk_drv_memo") && g_perf_drv_flag >= 0) return g_perf_drv_flag;
+#endif
     if (!strcmp(name, "nvk_ds_none")) return g_flag_ds_none < 0 ? dflt : g_flag_ds_none;
     if (!strcmp(name, "nvk_bindless_inc_sync")) return g_flag_bindless_inc < 0 ? dflt : g_flag_bindless_inc;
 #ifdef S2A_TEST_TREG_SCRUB
@@ -12420,13 +12434,85 @@ static void t_frec_img_diff(void) {
     CHECK(rp_frec_img_diff(px, rec, 4, 2, out, &bad, &sumd, box) == 0 && bad == 0 && sumd == 0 && box[2] == 0 && box[3] == 0);
 }
 
+#ifdef S2A_TEST_REPLAY_PERF
+static void t_perf_gate(void) {
+    uint64_t pf[RP_PERF_N], fr[RP_FR_N];
+    struct { int diag, hitch; uint64_t total, frame; } cases[] = {
+        {0, 0, 0, 0}, {1, 0, 7, 0}, {1, 1, 7, 7}, {0, 1, 0, 7}, {0, 0, 0, 0}, {5, 0, 7, 0},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        g_perf_diag_flag = cases[i].diag;
+        g_perf_hitch_flag = cases[i].hitch;
+        nvn_be_sub_begin();
+        rp_perf_take(pf);
+        rp_fr_perf_take(fr);
+        atomic_store_explicit(&g_perf_writes, 0, memory_order_relaxed);
+        rp_perf_add(RP_PERF_D_DRAW, 7);
+        rp_perf_take(pf);
+        rp_fr_perf_take(fr);
+        const unsigned writes = atomic_load_explicit(&g_perf_writes, memory_order_relaxed);
+        printf("perf gate[%zu]: diag=%d hitch=%d total=%llu frame=%llu window writes=%u\n", i,
+               cases[i].diag, cases[i].hitch, (unsigned long long)pf[RP_PERF_D_DRAW], (unsigned long long)fr[RP_FR_DRAW], writes);
+        CHECK(pf[RP_PERF_D_DRAW] == cases[i].total);
+        CHECK(fr[RP_FR_DRAW] == cases[i].frame);
+        CHECK(writes == (cases[i].diag != 0));
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+    }
+    // 帧回放独立于诊断属性，下一次边界读属性也不能撤掉它的采集许可。
+    g_perf_diag_flag = 0;
+    CHECK(!rp_perf_refresh());
+    rp_perf_take(pf);
+    rp_perf_replay(1);
+    CHECK(!rp_perf_refresh());
+    rp_perf_add(RP_PERF_D_DRAW, 11);
+    rp_perf_take(pf);
+    CHECK(pf[RP_PERF_D_DRAW] == 11);
+    rp_perf_replay(0);
+    rp_perf_add(RP_PERF_D_DRAW, 13);
+    rp_perf_take(pf);
+    CHECK(pf[RP_PERF_D_DRAW] == 0);
+    g_perf_diag_flag = 1;
+}
+static void t_perf_draw_flags(void) {
+    int rp_test_draw_flag(int drv_memo);
+    g_perf_bind_flag = 1; g_perf_drv_flag = 0;
+    for (int i = 0; i < 256; i++) { rp_test_draw_flag(0); rp_test_draw_flag(1); }
+    CHECK(rp_test_draw_flag(0) == 1 && rp_test_draw_flag(1) == 0);
+    g_perf_bind_flag = 0; g_perf_drv_flag = 1;
+    for (int i = 0; i < 256; i++) { rp_test_draw_flag(0); rp_test_draw_flag(1); }
+    CHECK(rp_test_draw_flag(0) == 0 && rp_test_draw_flag(1) == 1);
+    g_perf_bind_flag = g_perf_drv_flag = -1;
+}
+#endif
+
 int main(int argc, char **argv) {
+    rp_perf_refresh();
     if (argc == 2 && (!strcmp(argv[1], "--split-idle") || !strcmp(argv[1], "--split-draws"))) {
         const int idle = !strcmp(argv[1], "--split-idle");
         t_split_limits(idle);
         printf("split %s: %d checks, %d failures\n", idle ? "idle" : "draws", g_checks, g_fail);
         return g_fail != 0;
     }
+#ifdef S2A_TEST_REPLAY_PERF
+    if (argc == 2 && !strcmp(argv[1], "--perf-gates")) {
+        t_perf_gate();
+        extern int rp_draw_same_force;
+        rp_draw_same_force = 0;
+        g_same_env_reads = 0;
+        t_draw();
+        printf("draw_same=0: %u environment reads\n", g_same_env_reads);
+        CHECK(g_same_env_reads == 0);
+        rp_draw_same_force = 2;
+        t_draw();
+        printf("draw_same=2: %u environment reads\n", g_same_env_reads);
+        CHECK(g_same_env_reads > 0);
+        rp_draw_same_force = -1;
+        t_perf_draw_flags();
+        printf("perf gates: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
+#endif
 #ifdef S2A_GPU_LAND_TEST
     if (argc == 2 && !strcmp(argv[1], "--land-missing-write")) {
         for (int i = 0; i < 2; i++) for (int split = 0; split < 2; split++) t_missing_mixed_write(i, split);
