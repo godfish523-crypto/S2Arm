@@ -27,16 +27,18 @@ FALLBACK = '''    for (int k = 0; k < RP_PROG_STAGES; k++) if (p->c1_state[k] !=
 DRAW = 'g_gdraws == 1 && g_fb[1][0].u.b.buf == &g_arena_buf'
 
 mutations = [
-    ('已经落位的程序每次访问都重拷 slab', [('    if (state == 1 && p->c1_sig[st] == sig) {', '    if (0 && state == 1 && p->c1_sig[st] == sig) {')],
+    ('已经落位的程序每次访问都重拷 slab', [('    if (state == 1 && p->c1_sig[st] == sig && p->c1_src[st] == pg->c1[st]) {', '    if (0 && state == 1 && p->c1_sig[st] == sig && p->c1_src[st] == pg->c1[st]) {')],
      'rp_test_c1_slab_creates() == c1'),
     ('建不出来也不回退', [(FALLBACK, '    (void)0;   // 变异：不回退 slc_get_x')], (DRAW, 'g_fb[1][0].u.b.off + 2304 <= sizeof g_arena')),
     ('硬帽失效（满了还建）', [(CAP, '    /* 变异：不判硬帽 */')], DRAW),
+    ('结构体拷贝后换同首尾的 c1 不失效', [('if (state == 1 && p->c1_sig[st] == sig && p->c1_src[st] == pg->c1[st])', 'if (state == 1 && p->c1_sig[st] == sig)')],
+     'memcmp(s1.buf->cpu + s1.off, b, LEN)'),
     ('会话收尾不换代', [('    if (p->c1_epoch != ep) c1_prog_reset(p, ep);', '    if (0) c1_prog_reset(p, ep);')],
      ('q.c1_epoch != rp_test_c1_epoch()', 'memcmp(s1.buf->cpu + s1.off, c1, LEN)', ' 0')),
-    ('永久回退后还尝试分配', [('    if (state == 2 && p->c1_sig[st] == sig) {', '    if (0 && state == 2 && p->c1_sig[st] == sig) {')],
+    ('永久回退后还尝试分配', [('    if (state == 2 && p->c1_sig[st] == sig && p->c1_src[st] == pg->c1[st]) {', '    if (0 && state == 2 && p->c1_sig[st] == sig && p->c1_src[st] == pg->c1[st]) {')],
      'rp_test_c1_slab_tries() == t0'),
     # 复审补：失效判据的两条腿（内容 / 来源指针）各撤一条，t_c1_sig_content / t_c1_sig_ptr 必须红
-    ('签名不判内容（同指针改内容沿用旧 slab）', [('    if (state == 1 && p->c1_sig[st] == sig) {', '    if (state == 1) {')],
+    ('签名不判内容（同指针改内容沿用旧 slab）', [('    if (state == 1 && p->c1_sig[st] == sig && p->c1_src[st] == pg->c1[st]) {', '    if (state == 1 && p->c1_src[st] == pg->c1[st]) {')],
      '!memcmp(sc1.buf->cpu + sc1.off, c1, LEN)'),
     ('签名不含来源指针（换段不重拷）', [('    return ((uint64_t)(uintptr_t)src * UINT64_C(0x9E3779B97F4A7C15)) ^ a', '    return a')],
      '!memcmp(sb.buf->cpu + sb.off, pb, LEN)'),

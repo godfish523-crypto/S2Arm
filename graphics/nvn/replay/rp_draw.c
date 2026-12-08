@@ -1232,6 +1232,7 @@ static void c1_prog_reset(struct rp_prog *p, uint64_t epoch) {
     memset(p->c1_buf, 0, sizeof p->c1_buf);
     memset(p->c1_off, 0, sizeof p->c1_off);
     memset(p->c1_sig, 0, sizeof p->c1_sig);
+    memset(p->c1_src, 0, sizeof p->c1_src);
 }
 static int c1_slab_copy(const uint8_t *src, uint32_t bytes, nvn_gpu_buf *buf, uint64_t *off) {   // 回放线程单写
     const uint32_t align = c1_align();
@@ -1278,22 +1279,22 @@ static int c1_buf_get(nvn_gpu_cmd c, const struct rp_prog *pg, int st, nvn_gpu_s
     if (n > 256 * 1024) {   // 超大段不落 slab：走原稳定切片，不 skip（与原槽表方案一致，上限只约束 slab）
         return slc_get_x(c, (uint64_t)(uintptr_t)pg ^ sig, ((uint64_t)(st + 1) << 60) | n, pg->c1[st], sl, 1);
     }
-    if (state == 1 && p->c1_sig[st] == sig) {
+    if (state == 1 && p->c1_sig[st] == sig && p->c1_src[st] == pg->c1[st]) {
         *sl = (nvn_gpu_slice){p->c1_buf[st], p->c1_off[st], NULL, 0};
         return 1;
     }
-    if (state == 2 && p->c1_sig[st] == sig) {
+    if (state == 2 && p->c1_sig[st] == sig && p->c1_src[st] == pg->c1[st]) {
         if (!slc_get_x(c, (uint64_t)(uintptr_t)pg ^ sig, ((uint64_t)(st + 1) << 60) | n, pg->c1[st], sl, 1)) return 0;
         p->c1_buf[st] = sl->buf; p->c1_off[st] = sl->off;
         return 1;
     }
-    p->c1_state[st] = 0; p->c1_buf[st] = NULL; p->c1_off[st] = 0; p->c1_sig[st] = sig;
+    p->c1_state[st] = 0; p->c1_buf[st] = NULL; p->c1_off[st] = 0; p->c1_sig[st] = sig; p->c1_src[st] = pg->c1[st];
     int failed = 0;
     for (int k = 0; k < RP_PROG_STAGES; k++) {
         if (!(pg->c1_ok >> k & 1) || !pg->c1[k] || !pg->c1_len[k] || p->c1_state[k] == 1) continue;
         nvn_gpu_buf kb = NULL; uint64_t ko = 0;
         if (!c1_slab_copy(pg->c1[k], pg->c1_len[k], &kb, &ko)) { failed = 1; break; }
-        p->c1_buf[k] = kb; p->c1_off[k] = ko; p->c1_sig[k] = c1_prog_sig(pg->c1[k], pg->c1[k], pg->c1_len[k]); p->c1_state[k] = 1;
+        p->c1_buf[k] = kb; p->c1_off[k] = ko; p->c1_sig[k] = c1_prog_sig(pg->c1[k], pg->c1[k], pg->c1_len[k]); p->c1_src[k] = pg->c1[k]; p->c1_state[k] = 1;
     }
     if (!failed) { *sl = (nvn_gpu_slice){p->c1_buf[st], p->c1_off[st], NULL, 0}; return 1; }
     // 只降没落位的阶段：本轮已拷进 slab 的阶段留着 state=1（数据有效，白扔会占着 slab 又退回慢路）

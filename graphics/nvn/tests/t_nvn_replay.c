@@ -13472,6 +13472,24 @@ static void t_c1_slab_cap_one(void) {
     pass_fresh(); g_buf_cpu_auto = 0;
     free(progs); free(data);
 }
+// 结构体拷贝后换另一块 c1：长度、首尾 8 字节都相同，仅中间不同，必须按 src 指针失配重落位。
+static void t_c1_src_identity(void) {
+    enum { LEN = 64 };
+    static _Alignas(16) uint8_t a[LEN], b[LEN];
+    for (int i = 0; i < LEN; i++) a[i] = b[i] = (uint8_t)(0x20 + i);
+    a[0] = b[0] = 0x20; a[LEN - 1] = b[LEN - 1] = 0x20 + LEN - 1;
+    b[32] ^= 0x7f;                                   // 只改中间：首尾签名、长度不变
+    static struct rp_prog p;
+    memset(&p, 0, sizeof p); p.c1[1] = a; p.c1_len[1] = LEN; p.c1_ok = 2;
+    pass_fresh(); g_buf_cpu_auto = 1; rp_test_c1_slab_max = 8;
+    nvn_gpu_slice s0 = {0}, s1 = {0};
+    CHECK(rp_test_c1_buf(NULL, &p, 1, &s0) == 1);
+    struct rp_prog q = p; q.c1[1] = b;               // 同一缓存字段、换了源指针
+    CHECK(rp_test_c1_buf(NULL, &q, 1, &s1) == 1);
+    CHECK(s1.buf && s1.buf->cpu && !memcmp(s1.buf->cpu + s1.off, b, LEN));
+    CHECK(memcmp(a + 32, b + 32, 1) != 0 && s1.buf);  // 内容确实来自 b，不是旧 a 片
+    pass_fresh(); g_buf_cpu_auto = 0;
+}
 // 结构体拷贝 + 会话收尾：拷贝带着旧 epoch，reset 后必须重新落位，不能读旧 slab。
 static void t_c1_epoch_copy(void) {
     enum { LEN = 64 };
@@ -13944,6 +13962,7 @@ int main(int argc, char **argv) {
     t_c1_zero_table();
     t_c1_slab_cap_one();
     t_c1_epoch_copy();
+    t_c1_src_identity();
     t_c1_slab_no_leak();
     t_c1_slab_fallback();
     t_c1_sig_content();
