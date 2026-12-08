@@ -1404,6 +1404,38 @@ static void t_pool_l2_memo(void) {
     CHECK(rp_pool_count() == n0);
 }
 
+// 前置直接映射的可答区间守卫（pool_find_memo 里 l2 探测的 addr >= d->lo / addr < d->lim）：直接映射散列只看
+// addr >> 12，两个守卫要能被单测杀死，查询就得落在「同一 4 KiB 页、却分属不同池」的地址上。这里把外层池、
+// 嵌套小池、紧接在后的池排进同一页：外层池条目暖进直接映射格后，页内低于下界 / 高于上界的地址都必须被挡住。
+static uint8_t g_l2b_arena[1 << 20] __attribute__((aligned(0x1000)));
+static void t_pool_l2_bounds(void) {
+    extern uint64_t rp_pool_l2_hits(void);
+    const int n0 = rp_pool_count();
+    const uint64_t B = (uint64_t)(uintptr_t)g_l2b_arena;
+    const uint64_t BIG = 1u << 20, SMALL = 0x100, IN_SMALL = 0x10000, AFTER = 0x10200;
+    CHECK(pool_l2_slot_test(B + 0x10080) == pool_l2_slot_test(B + 0x10180) &&
+          pool_l2_slot_test(B + AFTER + 0x80) == pool_l2_slot_test(B + 0x10180));   // 前提：页内三个地址同格
+    nvn_be_pool_add(g_l2b_arena, BIG);                                   // 外层池，覆盖整块
+    nvn_be_pool_add((const void *)(uintptr_t)(B + IN_SMALL), SMALL);     // 嵌套在小池尾之前
+    nvn_be_pool_add((const void *)(uintptr_t)(B + AFTER), SMALL);        // 紧接其后：外层池条目的可答上界就是它的起点
+    const uint8_t *m = NULL; uint64_t n = 0;
+    // 暖外层池的条目：越过后一个池的起点之前、还在同一页。锁内二分答外层池，可答区间 [0x10100, 0x10200)
+    CHECK(rp_pool_find(B + 0x10180, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
+    const uint64_t l2a = rp_pool_l2_hits();
+    CHECK(rp_pool_find(B + 0x10180, 0x10, NULL, NULL) == 1);
+    CHECK(rp_pool_l2_hits() == l2a + 1);                                 // 直接映射格确实拿着外层池的条目
+    // 上界：越过 0x10200 的同页地址，不能由外层池的条目答（那条目的区间到 0x10200 为止）
+    CHECK(rp_pool_find(B + AFTER + 0x80, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + AFTER && n == SMALL);
+    // 重新暖回外层池的条目（MRU 里那条还在，命中时写回直接映射格）
+    CHECK(rp_pool_find(B + 0x10180, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
+    // 下界：小池里的同页地址，低于外层池条目的下界 0x10100，不能由它答
+    CHECK(rp_pool_find(B + 0x10080, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + IN_SMALL && n == SMALL);
+    nvn_be_pool_del((const void *)(uintptr_t)(B + AFTER));
+    nvn_be_pool_del((const void *)(uintptr_t)(B + IN_SMALL));
+    nvn_be_pool_del(g_l2b_arena);
+    CHECK(rp_pool_count() == n0);
+}
+
 // ---------- 嵌套池：一个池的存储落在另一个池的区间里（#1345） ----------
 // 契约：命中的是「起点不超过地址、且真正覆盖 [addr, addr+len) 的池里起点最大的那个」。
 // 旧实现只取「起点不超过地址的最后一个池」，候选装不下就返回 0——大池会被区间内的小池遮蔽。
@@ -12497,6 +12529,7 @@ int main(int argc, char **argv) {
 #endif
     t_prog_read_mask();
     t_pool_l2_memo();
+    t_pool_l2_bounds();
     t_pool_nested();
     t_tex_init_registers_only();
     t_alias();
