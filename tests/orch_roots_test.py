@@ -110,6 +110,18 @@ class RootsTest(unittest.TestCase):
             cur = refresh.seed(self.store, '原创', src)
         self.assertEqual(((cur / 'icon.jpg').read_bytes(), (cur / 'ctl/control.nacp').read_bytes()), (b'i2', b'n2'))
 
+    def test_seed_carries_offline_html(self):   # #2833：Windows 播种漏 html/，资源包没有离线网页、游戏开说明书 / 条款页时宿主报「包里没有离线网页」；期望手写：页面原样进现行、资源包源清单带 html
+        from pack.orch import refresh
+        from pack import pkg_srcs
+        src = self.home / 'ex'; (src / 'exefs').mkdir(parents=True); (src / 'exefs/main').write_bytes(b'm')
+        (src / 'romfs').mkdir(); (src / 'romfs/a').write_bytes(b'r')
+        (src / 'html/html-document/legalterms.htdocs').mkdir(parents=True)
+        (src / 'html/html-document/legalterms.htdocs/termsofservice.html').write_bytes(b'<html>tos</html>')
+        with patch.dict(os.environ, {'S2A_DUAL': '0'}):
+            cur = refresh.seed(self.store, '原创', src)
+        self.assertEqual((cur / 'html/html-document/legalterms.htdocs/termsofservice.html').read_bytes(), b'<html>tos</html>')
+        self.assertIn(('html', f'{cur}/html'), pkg_srcs.srcs(str(cur)))
+
     def test_reseed_with_dlc_replaces_aoc(self):   # 12-05 D-CHH9：带追加内容的款第二次播种撞「原地改了共用数据 aoc/…」整单红；期望手写：第二次照常提交、aoc/ 是新解包的
         from pack.orch import refresh
         src = self.home / 'ex'; (src / 'exefs').mkdir(parents=True); (src / 'exefs/main').write_bytes(b'm')
