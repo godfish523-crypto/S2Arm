@@ -5,7 +5,7 @@
 每个变异体在 build/ 下的副本里只重编 rp_draw.c 再链接，源码树不动。
   · t_c1_persist：同一程序第二次起复用同一块缓冲（顶点/片元各一块、互不串），换程序不串槽，会话收尾各 release 一次。
   · 负对照：重复插表 / 失败不回退 / 硬帽失效 / 会话收尾不换代 / 永久回退还分配，五种都必须红；
-    复审补两条：签名不判内容、签名不含来源指针（不弱于原槽表的 (src, len, 内容) 判据）；1,024 程序 × 5 轮只建一块 slab。
+    失效判据两条腿：签名不判内容、换源指针不失效（合起来不弱于原槽表的 (src, len, 内容) 判据）；1,024 程序 × 5 轮只建一块 slab。
 用法：python3 c1_persist_mutation_test.py
 """
 import os
@@ -37,11 +37,9 @@ mutations = [
      ('q.c1_epoch != rp_test_c1_epoch()', 'memcmp(s1.buf->cpu + s1.off, c1, LEN)', ' 0')),
     ('永久回退后还尝试分配', [('    if (state == 2 && p->c1_sig[st] == sig && p->c1_src[st] == pg->c1[st]) {', '    if (0 && state == 2 && p->c1_sig[st] == sig && p->c1_src[st] == pg->c1[st]) {')],
      'rp_test_c1_slab_tries() == t0'),
-    # 复审补：失效判据的两条腿（内容 / 来源指针）各撤一条，t_c1_sig_content / t_c1_sig_ptr 必须红
+    # 失效判据两条腿：内容（t_c1_sig_content）与来源指针（上面「换同首尾的 c1」变异，t_c1_src_identity / t_c1_sig_ptr 抓）
     ('签名不判内容（同指针改内容沿用旧 slab）', [('    if (state == 1 && p->c1_sig[st] == sig && p->c1_src[st] == pg->c1[st]) {', '    if (state == 1 && p->c1_src[st] == pg->c1[st]) {')],
      '!memcmp(sc1.buf->cpu + sc1.off, c1, LEN)'),
-    ('签名不含来源指针（换段不重拷）', [('    return ((uint64_t)(uintptr_t)src * UINT64_C(0x9E3779B97F4A7C15)) ^ a', '    return a')],
-     '!memcmp(sb.buf->cpu + sb.off, pb, LEN)'),
 ]
 
 others = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',

@@ -1219,12 +1219,13 @@ static int c1_slab_cap(void) {
 static int slc_get_x(nvn_gpu_cmd c, uint64_t k0, uint64_t k1, const void *src, nvn_gpu_slice *sl, int stable);   // 定义在本文件后面
 static uint32_t c1_align(void) { const uint32_t a = caps_cached()->min_ubo_align; return a > 256u ? a : 256u; }
 // 落位判据（必须不弱于原 4096 槽表：那张表按 (pg, pi, src, raw_len, len) 认同一内容）：
-//   来源指针 + 原始长度 + 首 8 字节 + 尾 8 字节。指针换了（程序对象被换段）必定重拷；首尾内容变了也重拷。
+//   来源身份用 c1_src 精确比（不混进哈希，混进去会撞）：指针换了（程序对象被换段）必定重拷；
+//   内容签名 = 原始长度 + 首 8 字节 + 尾 8 字节，首尾内容变了也重拷。
 //   只读 [0, n) 之内，不碰 16 字节补齐区（补齐区属于分配器，不是内容；预热清单那条链只按 4 字节补齐）。
-static uint64_t c1_prog_sig(const void *src, const uint8_t *p, uint32_t n) {
+static uint64_t c1_prog_sig(const uint8_t *p, uint32_t n) {
     uint64_t a = 0, b = 0;
     if (n >= 8) { memcpy(&a, p, 8); memcpy(&b, p + n - 8, 8); }
-    return ((uint64_t)(uintptr_t)src * UINT64_C(0x9E3779B97F4A7C15)) ^ a ^ (b * UINT64_C(0xD6E8FEB86659FD93)) ^ ((uint64_t)n << 32);
+    return a ^ (b * UINT64_C(0xD6E8FEB86659FD93)) ^ ((uint64_t)n << 32);
 }
 static void c1_prog_reset(struct rp_prog *p, uint64_t epoch) {
     p->c1_epoch = epoch;
@@ -1274,7 +1275,7 @@ static int c1_buf_get(nvn_gpu_cmd c, const struct rp_prog *pg, int st, nvn_gpu_s
     const uint64_t ep = atomic_load_explicit(&g_c1_epoch, memory_order_relaxed);
     if (p->c1_epoch != ep) c1_prog_reset(p, ep);
     const uint32_t n = (pg->c1_len[st] + 15u) & ~15u;
-    const uint64_t sig = c1_prog_sig(pg->c1[st], pg->c1[st], pg->c1_len[st]);
+    const uint64_t sig = c1_prog_sig(pg->c1[st], pg->c1_len[st]);
     const uint8_t state = p->c1_state[st];
     if (n > 256 * 1024) {   // 超大段不落 slab：走原稳定切片，不 skip（与原槽表方案一致，上限只约束 slab）
         return slc_get_x(c, (uint64_t)(uintptr_t)pg ^ sig, ((uint64_t)(st + 1) << 60) | n, pg->c1[st], sl, 1);
@@ -1294,7 +1295,7 @@ static int c1_buf_get(nvn_gpu_cmd c, const struct rp_prog *pg, int st, nvn_gpu_s
         if (!(pg->c1_ok >> k & 1) || !pg->c1[k] || !pg->c1_len[k] || p->c1_state[k] == 1) continue;
         nvn_gpu_buf kb = NULL; uint64_t ko = 0;
         if (!c1_slab_copy(pg->c1[k], pg->c1_len[k], &kb, &ko)) { failed = 1; break; }
-        p->c1_buf[k] = kb; p->c1_off[k] = ko; p->c1_sig[k] = c1_prog_sig(pg->c1[k], pg->c1[k], pg->c1_len[k]); p->c1_src[k] = pg->c1[k]; p->c1_state[k] = 1;
+        p->c1_buf[k] = kb; p->c1_off[k] = ko; p->c1_sig[k] = c1_prog_sig(pg->c1[k], pg->c1_len[k]); p->c1_src[k] = pg->c1[k]; p->c1_state[k] = 1;
     }
     if (!failed) { *sl = (nvn_gpu_slice){p->c1_buf[st], p->c1_off[st], NULL, 0}; return 1; }
     // 只降没落位的阶段：本轮已拷进 slab 的阶段留着 state=1（数据有效，白扔会占着 slab 又退回慢路）
