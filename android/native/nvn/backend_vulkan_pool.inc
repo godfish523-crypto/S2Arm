@@ -65,11 +65,54 @@ static int pool_view_class(const struct nvn_gpu_view_s *v) {
     if (!v || !v->tex || !v->view || !nvn_fmt_info_of(v->nvn_format, &info)) return -1;
     return info.kind == NVN_FMT_UINT ? 1 : info.kind == NVN_FMT_SINT ? 2 : 0;
 }
+#ifdef S2A_NVK_POOL_HOST_TEST
+static uint64_t g_pool_view_probes;
+#endif
+
+// Resolve untrusted handles by address under g_mu, before reading any view fields.
 static struct nvn_gpu_view_s *pool_live_view(nvn_gpu_view h) {
-    struct nvn_gpu_view_s *v = g.views;
-    while (v && v != h) v = v->all_next;
-    return v && !v->released ? v : NULL;
+    const int linear = g.pool_view_lookup_linear;
+    struct nvn_gpu_view_s *v = linear ? g.views : g.pool_views[pool_view_bucket(h)];
+    for (; v; v = linear ? v->all_next : v->pool_next) {
+#ifdef S2A_NVK_POOL_HOST_TEST
+        g_pool_view_probes++;
+#endif
+        if (v == h) return v->released ? NULL : v;
+    }
+    return NULL;
 }
+
+#ifdef S2A_NVK_POOL_HOST_TEST
+// Run the same lookup used by pool normalization without creating a Vulkan device.
+int nvn_gpu_vk_test_pool_view_lookup(uint32_t count, uint64_t *probes) {
+    struct nvn_gpu_view_s *views = calloc(count, sizeof *views);
+    if (!views) return 1;
+    int bad = 0;
+    pthread_mutex_lock(&g_mu);
+    for (uint32_t i = 0; i < count; i++) view_link_locked(&g, &views[i]);
+    g_pool_view_probes = 0;
+    for (uint32_t i = 0; i < count; i++) bad += pool_live_view(&views[i]) != &views[i];
+    *probes = g_pool_view_probes;
+
+    // A released view still retained by a snapshot cannot enter another snapshot.
+    views[0].released = 1;
+    bad += pool_live_view(&views[0]) != NULL;
+    for (uint32_t i = 0; i < count; i += 2) view_unlink_locked(&g, &views[i]);
+    for (uint32_t i = 0; i < count; i++) {
+        bad += pool_live_view(&views[i]) != (i % 2 ? &views[i] : NULL);
+        if (i % 2) view_unlink_locked(&g, &views[i]);
+    }
+    // A fresh registration at the same address has its own lifetime.
+    views[0].released = 0;
+    view_link_locked(&g, &views[0]);
+    bad += pool_live_view(&views[0]) != &views[0];
+    view_unlink_locked(&g, &views[0]);
+    bad += pool_live_view(&views[0]) != NULL;
+    pthread_mutex_unlock(&g_mu);
+    free(views);
+    return bad;
+}
+#endif
 static struct nvn_gpu_samp_s *pool_live_samp(nvn_gpu_samp h) {
     struct nvn_gpu_samp_s *s = g.samps;
     while (s && s != h) s = s->all_next;

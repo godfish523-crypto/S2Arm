@@ -3,12 +3,14 @@
 // 池表 bind 的竞态用例：不建 VkDevice，只跑后端里的宿主自检入口
 // （backend_vulkan_pool.inc 的 nvn_gpu_vk_test_pool_race）。
 // 受控交错在 bind 取到快照引用之后执行 release；判据是「取到的是不是已释放/已销毁的表」。
+#include <inttypes.h>
 #include <stddef.h>
 #include <stdio.h>
 
 #include "nvn_plat.h"
 
 extern int nvn_gpu_vk_test_pool_race(void);
+extern int nvn_gpu_vk_test_pool_view_lookup(uint32_t count, uint64_t *probes);
 
 // 平台替身：这条用例只走句柄/锁路径，不读系统属性、不写日志、不落盘。
 // 签名照 graphics/nvn/replay/nvn_plat.h，和 t_backend_vk.c 里的宿主实现同口径。
@@ -24,5 +26,14 @@ int main(void) {
         return 1;
     }
     printf("pool bind race: PASS\n");
+    enum { VIEW_COUNT = 4096, PROBE_BUDGET = VIEW_COUNT * 16 };
+    uint64_t probes = 0;
+    bad = nvn_gpu_vk_test_pool_view_lookup(VIEW_COUNT, &probes);
+    if (bad || probes > PROBE_BUDGET) {
+        printf("FAIL pool view lookup: %d views, %" PRIu64 " probes (budget %d), %d lifetime failures\n",
+               VIEW_COUNT, probes, PROBE_BUDGET, bad);
+        return 1;
+    }
+    printf("pool view lookup: %d views, %" PRIu64 " probes, zero lifetime failures\n", VIEW_COUNT, probes);
     return 0;
 }

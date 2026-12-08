@@ -248,6 +248,7 @@ struct nvn_gpu_view_s {
     struct { uint16_t idx; uint32_t gen; VkFramebuffer fb; } fbs[6];
     uint8_t nfbs, fbs_overflow;   // 溢出（同一个视图用在 6 个以上帧缓冲里）：销毁时退回全表扫
     struct nvn_gpu_view_s *all_next;
+    struct nvn_gpu_view_s *pool_next;
     struct nvn_gpu_view_s **all_pprev;   // 指向「指着我的那个指针」（链头 g.views，或前一个视图的 all_next）：摘链 O(1)，见 view_unlink_locked
 };
 
@@ -646,6 +647,8 @@ struct report_probe {
     VkFence fence;
 };
 
+enum { POOL_VIEW_BUCKETS = 4096 };
+
 struct nvn_gpu_vk {
     struct s2a_vk_device *dev;
     PFN_vkGetImageMemoryRequirements2 image_requirements2;
@@ -704,6 +707,8 @@ struct nvn_gpu_vk {
     struct nvn_gpu_buf_s *bufs;
     struct nvn_gpu_tex_s *texs;
     struct nvn_gpu_view_s *views;
+    struct nvn_gpu_view_s *pool_views[POOL_VIEW_BUCKETS];  // g_mu; only a lookup index, owns no views
+    int pool_view_lookup_linear;
     struct nvn_gpu_samp_s *samps;
     struct nvn_gpu_pool_table_s *pools;
     uint32_t border_live;          // 存活的自定义边框色 VkSampler 个数，对照 dev->custom_border_max（g_mu 下改）
@@ -1799,11 +1804,17 @@ static void destroy_tex_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_tex_s *t) {
 static uint64_t g_dv_steps_total;   // 旧路径走过的节点数（会话累计；用例读，缺省路径恒为 0）
 static int g_ulist_cur = -1, g_fbdrop_cur = -1;   // 开关缓存（-1 = 还没读）；每 256 次调用重读一次，用例钩子（nvn_vk_dbg_view_stat 5）可立刻作废
 static int view_ulist_on(void) { static uint32_t k; if (g_ulist_cur < 0 || !(++k & 255)) g_ulist_cur = nvn_plat_flag("nvk_ulist", 1) != 0; return g_ulist_cur; }
+static uint32_t pool_view_bucket(nvn_gpu_view v) {
+    return pool_hash64((uint64_t)(uintptr_t)v, POOL_VIEW_BUCKETS);
+}
 static void view_link_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_view_s *v) {
     v->all_next = vk->views;
     if (vk->views) vk->views->all_pprev = &v->all_next;
     v->all_pprev = &vk->views;
     vk->views = v;
+    struct nvn_gpu_view_s **bucket = &vk->pool_views[pool_view_bucket(v)];
+    v->pool_next = *bucket;
+    *bucket = v;
 }
 static void view_unlink_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_view_s *v) {
     struct nvn_gpu_view_s **pp;
@@ -1821,6 +1832,11 @@ static void view_unlink_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_view_s *v) 
     if (v->all_next) v->all_next->all_pprev = pp;
     v->all_next = NULL;
     v->all_pprev = NULL;
+
+    pp = &vk->pool_views[pool_view_bucket(v)];
+    while (*pp && *pp != v) pp = &(*pp)->pool_next;
+    if (*pp) *pp = v->pool_next;
+    v->pool_next = NULL;
 }
 // 诊断读数（nvk_diag 的 GPUTIME 位 开着才计）：销毁视图的次数、整个函数的用时、其中摘链的用时；见 nvn_gpu_present 里的「视图销毁」那一行。
 static uint64_t g_dv_ns[2], g_dv_n;
@@ -3400,6 +3416,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
 
     memset(&g, 0, sizeof g);
     diag_open();
+    g.pool_view_lookup_linear = nvn_plat_flag("nvk_pool_view_index", 1) == 0;
     memset(g_sh_ht, 0, sizeof g_sh_ht);
     g_sh_shared = g_sh_made = 0;
     g.dev = dev;
@@ -3735,6 +3752,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     pc_destroy_all();
     struct nvn_gpu_view_s *vw = g.views;
     g.views = NULL;
+    memset(g.pool_views, 0, sizeof g.pool_views);
     while (vw) {
         struct nvn_gpu_view_s *vn = vw->all_next;
         if (vw->att) vkDestroyImageView(g.d, vw->att, NULL);

@@ -38,6 +38,7 @@ import pathlib, sys
 src, dst, mode = sys.argv[1:]
 s = pathlib.Path(src).read_text()
 mutations = {
+ '-race-neg-view-lookup': ('const int linear = g.pool_view_lookup_linear;', 'const int linear = 1;'),
  '-race-neg-atomic': (
    "    if (!p || p->released) { pthread_mutex_unlock(&g_mu); return 0; }\n    p->refs++;\n    pthread_mutex_unlock(&g_mu);\n",
    "    if (!p || p->released) { pthread_mutex_unlock(&g_mu); return 0; }\n    pthread_mutex_unlock(&g_mu);\n#ifdef S2A_NVK_POOL_HOST_TEST\n    if (g_pool_test_hook) { void (*hook)(nvn_gpu_pool_table) = g_pool_test_hook; g_pool_test_hook = NULL; hook(t); }\n#endif\n    pthread_mutex_lock(&g_mu);\n    p->refs++;\n    pthread_mutex_unlock(&g_mu);\n"),
@@ -70,6 +71,7 @@ PYRACE
         -race-neg-atomic) expected='AddressSanitizer|FAIL race bind' ;;
         -race-neg-released) expected='FAIL released table resurrected' ;;
         -race-neg-unref) expected='FAIL layout failure leaked ref' ;;
+        -race-neg-view-lookup) expected='FAIL pool view lookup: 4096 views, 8390656 probes' ;;
         *) exit 2 ;;
     esac
     grep -qE "$expected" "$out/race.log" || { echo "mutation $mode failed somewhere else" >&2; exit 1; }
