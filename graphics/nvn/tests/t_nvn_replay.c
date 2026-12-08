@@ -13538,6 +13538,36 @@ static void t_c1_slab_fallback(void) {
     g_fprog.c1[1] = NULL; g_fprog.c1_len[1] = 0; g_fprog.c1_ok = 0;
     g_buf_cpu_auto = auto0; pass_fresh();
 }
+// 同指针同长度、只改内容（首字节）：签名变 → 必须重拷，不得沿用旧 slab 内容。
+static void t_c1_sig_content(void) {
+    enum { LEN = 64 };
+    static _Alignas(16) uint8_t c1[LEN]; for (int i = 0; i < LEN; i++) c1[i] = (uint8_t)(0x50 + i);
+    static struct rp_prog p; memset(&p, 0, sizeof p); p.c1[1] = c1; p.c1_len[1] = LEN; p.c1_ok = 2;
+    pass_fresh(); g_buf_cpu_auto = 1; rp_test_c1_slab_max = 8;
+    nvn_gpu_slice sc0 = {0};
+    CHECK(rp_test_c1_buf(NULL, &p, 1, &sc0) == 1 && sc0.buf && sc0.buf->cpu && !memcmp(sc0.buf->cpu + sc0.off, c1, LEN));
+    c1[0] ^= 0xC3;                                     // 内容变、指针与长度都不变
+    nvn_gpu_slice sc1 = {0};
+    CHECK(rp_test_c1_buf(NULL, &p, 1, &sc1) == 1);
+    CHECK(sc1.buf && sc1.buf->cpu && !memcmp(sc1.buf->cpu + sc1.off, c1, LEN));
+    pass_fresh(); g_buf_cpu_auto = 0;
+}
+// 同长度、首尾 8 字节相同、只有中间不同、来源指针换了一处：签名含指针 → 必须重拷（旧槽表按 src 判，同样要重拷）。
+static void t_c1_sig_ptr(void) {
+    enum { LEN = 256 };
+    static _Alignas(16) uint8_t pa[LEN], pb[LEN];
+    for (int i = 0; i < LEN; i++) pa[i] = pb[i] = (uint8_t)(i * 5 + 1);
+    pb[LEN / 2] ^= 0x7E;                               // 只改中间：首尾 8 字节与长度都不变
+    static struct rp_prog p; memset(&p, 0, sizeof p); p.c1[1] = pa; p.c1_len[1] = LEN; p.c1_ok = 2;
+    pass_fresh(); g_buf_cpu_auto = 1; rp_test_c1_slab_max = 8;
+    nvn_gpu_slice sa = {0};
+    CHECK(rp_test_c1_buf(NULL, &p, 1, &sa) == 1 && sa.buf && sa.buf->cpu && !memcmp(sa.buf->cpu + sa.off, pa, LEN));
+    p.c1[1] = pb;                                      // 同一程序对象换段
+    nvn_gpu_slice sb = {0};
+    CHECK(rp_test_c1_buf(NULL, &p, 1, &sb) == 1);
+    CHECK(sb.buf && sb.buf->cpu && !memcmp(sb.buf->cpu + sb.off, pb, LEN));
+    pass_fresh(); g_buf_cpu_auto = 0;
+}
 #endif  // C1 零表用例只在 S2A_GPU_LAND_TEST 编译（t_nvn_res / draw_same 也带这份 fixture）
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--pass-store-order")) {
@@ -13916,6 +13946,8 @@ int main(int argc, char **argv) {
     t_c1_epoch_copy();
     t_c1_slab_no_leak();
     t_c1_slab_fallback();
+    t_c1_sig_content();
+    t_c1_sig_ptr();
 #endif
     t_pool_stats_shutdown();   // 会话收尾会复位整个回放核心：必须是最后一个用例（不看上传计数）
     CHECK(g_dirtylog_dflt != 0 ? g_alog_events > 0 && g_alog_reads > 0 : g_alog_events == 0 && g_alog_reads == 0);   // 两档各走各的路：开那一档受跟踪的池真读了日志，关那一档一次也没开过

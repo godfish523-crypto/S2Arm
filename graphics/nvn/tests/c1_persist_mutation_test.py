@@ -4,7 +4,8 @@
 """程序自带常量段（C1）持久缓冲（rp_draw.c c1_buf_get，Wave P1）的点变异：
 每个变异体在 build/ 下的副本里只重编 rp_draw.c 再链接，源码树不动。
   · t_c1_persist：同一程序第二次起复用同一块缓冲（顶点/片元各一块、互不串），换程序不串槽，会话收尾各 release 一次。
-  · 负对照：重复插表 / 失败不回退 / 硬帽失效 / 跨 slab 阶段共用第 0 块，四种都必须红；1,024 程序 × 5 轮只建一块 slab。
+  · 负对照：重复插表 / 失败不回退 / 硬帽失效 / 会话收尾不换代 / 永久回退还分配，五种都必须红；
+    复审补两条：签名不判内容、签名不含来源指针（不弱于原槽表的 (src, len, 内容) 判据）；1,024 程序 × 5 轮只建一块 slab。
 用法：python3 c1_persist_mutation_test.py
 """
 import os
@@ -21,7 +22,7 @@ CC = os.environ.get('CC', 'cc')
 SRC = 'graphics/nvn/replay/rp_draw.c'
 
 CAP = '    if (g_c1_nslab >= c1_slab_cap()) return 0;'
-FALLBACK = '''    for (int k = 0; k < RP_PROG_STAGES; k++) if ((pg->c1_ok >> k & 1) && pg->c1[k] && pg->c1_len[k]) p->c1_state[k] = 2;
+FALLBACK = '''    for (int k = 0; k < RP_PROG_STAGES; k++) if (p->c1_state[k] != 1 && (pg->c1_ok >> k & 1) && pg->c1[k] && pg->c1_len[k]) p->c1_state[k] = 2;
     if (!slc_get_x(c, (uint64_t)(uintptr_t)pg ^ sig, ((uint64_t)(st + 1) << 60) | n, pg->c1[st], sl, 1)) return 0;'''
 DRAW = 'g_gdraws == 1 && g_fb[1][0].u.b.buf == &g_arena_buf'
 
@@ -34,6 +35,11 @@ mutations = [
      ('q.c1_epoch != rp_test_c1_epoch()', 'memcmp(s1.buf->cpu + s1.off, c1, LEN)', ' 0')),
     ('永久回退后还尝试分配', [('    if (state == 2 && p->c1_sig[st] == sig) {', '    if (0 && state == 2 && p->c1_sig[st] == sig) {')],
      'rp_test_c1_slab_tries() == t0'),
+    # 复审补：失效判据的两条腿（内容 / 来源指针）各撤一条，t_c1_sig_content / t_c1_sig_ptr 必须红
+    ('签名不判内容（同指针改内容沿用旧 slab）', [('    if (state == 1 && p->c1_sig[st] == sig) {', '    if (state == 1) {')],
+     '!memcmp(sc1.buf->cpu + sc1.off, c1, LEN)'),
+    ('签名不含来源指针（换段不重拷）', [('    return ((uint64_t)(uintptr_t)src * UINT64_C(0x9E3779B97F4A7C15)) ^ a', '    return a')],
+     '!memcmp(sb.buf->cpu + sb.off, pb, LEN)'),
 ]
 
 others = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
