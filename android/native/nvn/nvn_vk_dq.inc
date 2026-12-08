@@ -54,6 +54,8 @@ static pthread_spinlock_t g_dq_pl;   // the producers' lock, from dq_rec_begin t
 static pthread_mutex_t g_dq_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_dq_cv, g_dq_dcv = PTHREAD_COND_INITIALIZER;   // g_dq_cv 在 vk_dq_init 里按单调时钟初始化（录制线程定时醒要用）；录制线程起来之前没有人睡在它上面，也没有人叫它
 static _Atomic int g_dq_on;   // 开关：dq_poll 在提交处改，各生产者线程读（relaxed：切换点之后的调用走新路径即可）
 static int g_dq_fatal;   // 录制线程执行 begin/end/reset 失败时的首个 VkResult；__atomic_* 读写（plain int，适配 Clang）
+static unsigned g_dq_fatal_op;
+static pthread_mutex_t g_dq_failure_mu = PTHREAD_MUTEX_INITIALIZER;   // 报错和清除时把 VkResult 与 op 作为一对读写
 #define DQ_ON() atomic_load_explicit(&g_dq_on, memory_order_relaxed)
 static uint64_t g_dq_recs, g_dq_drains, g_dq_direct;   // records queued, drains, calls made directly (unknown arguments); 诊断计数，各线程可能同时读写：一律 relaxed 原子访问
 static _Atomic uint32_t g_dq_cur_op;                   // 录制线程正在做 / 刚开始做的那条的 op（清空等超时的自报红里指出卡在哪一类调用）
@@ -269,6 +271,23 @@ static int dq_fill_take(uint64_t t) {
     return 2;
 }
 
+static void dq_note_failure(unsigned op, VkResult rr) {
+    pthread_mutex_lock(&g_dq_failure_mu);
+    int expected = VK_SUCCESS;
+    if (__atomic_compare_exchange_n(&g_dq_fatal, &expected, (int)rr, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        g_dq_fatal_op = op;
+    pthread_mutex_unlock(&g_dq_failure_mu);
+}
+
+struct dq_failure { int result; unsigned op; };
+static struct dq_failure dq_take_failure(void) {
+    pthread_mutex_lock(&g_dq_failure_mu);
+    struct dq_failure failure = {__atomic_exchange_n(&g_dq_fatal, VK_SUCCESS, __ATOMIC_RELAXED), g_dq_fatal_op};
+    g_dq_fatal_op = 0;
+    pthread_mutex_unlock(&g_dq_failure_mu);
+    return failure;
+}
+
 static void dq_run(const dq_rec_hdr *h) {
     const uint8_t *p = (const uint8_t *)(h + 1); VkCommandBuffer cb = h->cb;
     switch (h->op) {
@@ -308,9 +327,9 @@ static void dq_run(const dq_rec_hdr *h) {
         r_vkUpdateDescriptorSets(a->dev, a->nwrite, w, 0, NULL);
         break; }
     case OP_DQ_BEGIN_CMD: { const a_dq_begin *a = (const void *)p; VkCommandBufferBeginInfo bi; memset(&bi, 0, sizeof bi); bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO; bi.flags = a->flags;
-        VkResult rr = vkBeginCommandBuffer(a->cb, &bi); if (rr != VK_SUCCESS) __atomic_store_n(&g_dq_fatal, (int)rr, __ATOMIC_RELEASE); break; }
-    case OP_DQ_END_CMD: { VkCommandBuffer cb_end; memcpy(&cb_end, p, sizeof cb_end); VkResult rr = vkEndCommandBuffer(cb_end); if (rr != VK_SUCCESS) __atomic_store_n(&g_dq_fatal, (int)rr, __ATOMIC_RELEASE); break; }
-    case OP_DQ_RESET_POOL: { const a_dq_pool *a = (const void *)p; VkResult rr = vkResetCommandPool(a->dev, a->pool, a->flags); if (rr != VK_SUCCESS) __atomic_store_n(&g_dq_fatal, (int)rr, __ATOMIC_RELEASE); break; }
+        VkResult rr = vkBeginCommandBuffer(a->cb, &bi); if (rr != VK_SUCCESS) dq_note_failure(h->op, rr); break; }
+    case OP_DQ_END_CMD: { VkCommandBuffer cb_end; memcpy(&cb_end, p, sizeof cb_end); VkResult rr = vkEndCommandBuffer(cb_end); if (rr != VK_SUCCESS) dq_note_failure(h->op, rr); break; }
+    case OP_DQ_RESET_POOL: { const a_dq_pool *a = (const void *)p; VkResult rr = vkResetCommandPool(a->dev, a->pool, a->flags); if (rr != VK_SUCCESS) dq_note_failure(h->op, rr); break; }
     case OP_vkCmdBindDescriptorSets: { const a_sets *a = (const void *)p; const VkDescriptorSet *s = (const void *)(p + sizeof *a);
         r_vkCmdBindDescriptorSets(cb, a->bp, a->l, a->first, a->n, s, a->ndyn, a->ndyn ? (const uint32_t *)(s + a->n) : NULL); break; }
     case OP_vkCmdBindVertexBuffers: { const a_range *a = (const void *)p; const VkBuffer *b = (const void *)(p + sizeof *a);
@@ -693,8 +712,13 @@ direct: vk_dq_drain(); return vkResetCommandPool(d, p, f);
 }
 static VkResult dq_queue_submit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f, uint64_t *driver_ns) {
     vk_dq_drain();
-    const int fatal = __atomic_exchange_n(&g_dq_fatal, 0, __ATOMIC_ACQ_REL);
-    if (fatal) { VKLOG("【红】DQ 录制线程执行 begin/end/reset 失败（VkResult %d），提交返回失败", fatal); return (VkResult)fatal; }
+    if (__atomic_load_n(&g_dq_fatal, __ATOMIC_ACQUIRE) != VK_SUCCESS) {
+        const struct dq_failure failure = dq_take_failure();
+        if (failure.result != VK_SUCCESS) {
+            VKLOG("【红】DQ 录制线程执行 %s 失败（VkResult %d），提交返回失败", g_dq_names[failure.op], failure.result);
+            return (VkResult)failure.result;
+        }
+    }
     dq_poll();
     stage_mark mark = stage_enter(WD_SUBMIT);
     const uint64_t start = driver_ns ? dq_now_ns() : 0;
@@ -737,6 +761,7 @@ static void dq_poll(void) {
 }
 // 设备建好之后、第一处 Vulkan 命令之前调一次。取不到环内存就一直按「关」走。
 static void vk_dq_init(VkDevice dev) {
+    (void)dq_take_failure();
 #define DQ_GET(f) r_##f = (PFN_##f)vkGetDeviceProcAddr(dev, #f);
     DQ_CMDS(DQ_GET)
     // The instance requests Vulkan 1.1: use the explicitly enabled KHR aliases.
@@ -760,6 +785,12 @@ static void vk_dq_init(VkDevice dev) {
     g_dq_rec_th = t;
     g_dq_ring = ring;
     atomic_store_explicit(&g_dq_on, nvn_plat_flag("nvk_dq", 1) != 0, memory_order_relaxed);   // 起始值；之后由 dq_poll 在提交处跟着开关变
+}
+
+static void vk_dq_shutdown(void) {
+    // 录制线程跨会话沿用。先等本会话最后的记录做完，再清除尚未被提交取走的错误。
+    vk_dq_drain();
+    (void)dq_take_failure();
 }
 
 // 销毁：队列里可能还有引用这个对象的调用没做（录了命令、没提交就放弃的那一段——同步模型下录完再销毁无害，这里得先把队列做完）。
