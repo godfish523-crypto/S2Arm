@@ -12110,6 +12110,17 @@ static void test_land_readback(int fail_invalidate) {
     }
     nvn_gpu_vk_test_land_gate(NULL);
     g_land_test_on = -1;
+    {   // 命令缓冲 begin/end 与整池 reset 是否真的交给录制线程：DQ=1 时三类都必须有记录，DQ=0 时一条也不许记。
+        extern uint64_t nvn_vk_dbg_dq_opcnt(const char *name);
+        const uint64_t nb = nvn_vk_dbg_dq_opcnt("begin_command_buffer"), ne = nvn_vk_dbg_dq_opcnt("end_command_buffer"),
+                       nr = nvn_vk_dbg_dq_opcnt("reset_command_pool");
+        if (getenv("S2A_TEST_NVK_DQ"))
+            CHECK(nb > 0 && ne > 0 && nr > 0, "land: DQ 未接管 begin/end/reset（记录 %llu/%llu/%llu）",
+                  (unsigned long long)nb, (unsigned long long)ne, (unsigned long long)nr);
+        else
+            CHECK(nb == 0 && ne == 0 && nr == 0, "land: DQ 关着仍记录了 begin/end/reset（%llu/%llu/%llu）",
+                  (unsigned long long)nb, (unsigned long long)ne, (unsigned long long)nr);
+    }
 }
 
 enum { LAND_PAGE = 4096, LAND_BITMAP_BYTES = 256 * 1024 };

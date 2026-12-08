@@ -700,8 +700,9 @@ direct: vk_dq_drain(); return vkBeginCommandBuffer(cb, bi);
 }
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkEndCommandBuffer(VkCommandBuffer cb) {
     if (!DQ_ON() || !g_dq_ring) { vk_dq_drain(); stage_mark mark = stage_enter(WD_END_RECORD); VkResult result = vkEndCommandBuffer(cb); stage_leave(mark); return result; }
+    // 记录路径下 end 的耗时落在录制线程的 WD_RECORD 里，不再单独算 WD_END_RECORD。
     { DQ_BEGIN(OP_DQ_END_CMD, VkCommandBuffer, 0); memcpy(a, &cb, sizeof cb); (void)at_; dq_rec_end(base_); return VK_SUCCESS; }
-direct: vk_dq_drain(); return vkEndCommandBuffer(cb);
+direct: vk_dq_drain(); { stage_mark mark = stage_enter(WD_END_RECORD); VkResult result = vkEndCommandBuffer(cb); stage_leave(mark); return result; }
 }
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkAllocateCommandBuffers(VkDevice d, const VkCommandBufferAllocateInfo *ai, VkCommandBuffer *cb) { vk_dq_drain(); return vkAllocateCommandBuffers(d, ai, cb); }
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkResetCommandPool(VkDevice d, VkCommandPool p, VkCommandPoolResetFlags f) {
@@ -816,6 +817,10 @@ static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkFreeDescriptorSets(VkDevice d, Vk
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkResetDescriptorPool(VkDevice d, VkDescriptorPool p, VkDescriptorPoolResetFlags f) { vk_dq_drain(); return vkResetDescriptorPool(d, p, f); }
 
 uint64_t nvn_vk_dbg_dq_recs(void) { return __atomic_load_n(&g_dq_recs, __ATOMIC_RELAXED); }   // 用例读：至今交给录制线程的调用数
+uint64_t nvn_vk_dbg_dq_opcnt(const char *name) {   // 用例读：某一类调用经过包装多少次（按 g_dq_names 的名字查，找不到返回 0）
+    for (int i = 0; i < OP_N; i++) if (g_dq_names[i] && !strcmp(g_dq_names[i], name)) return __atomic_load_n(&g_dq_cnt[i], __ATOMIC_RELAXED);
+    return 0;
+}
 uint64_t nvn_vk_dbg_dq_stat(int i) { return i >= 0 && i < DQS_N ? __atomic_load_n(&g_dq_st[i], __ATOMIC_RELAXED) : 0; }   // 用例读：等活读数（见 DQS_*；nvk_diag 的 GPUTIME 位 开着才计）
 int nvn_vk_dbg_dq_thread_cpu_ns(uint64_t *ns) {   // 用例读：录制线程至今用掉的 CPU 纳秒（没起来返回 -1）
     clockid_t cid; struct timespec ts;
