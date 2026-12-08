@@ -1278,7 +1278,8 @@ static _Atomic uint64_t g_lp_link_refused;   // 出包预编程序因两段接�
 //   选层折叠 layer_sel、顶点存储拆分 vac 指针。rs 两表按内联阶段数（3）开，细分阶段不占（读处只看片元阶段）。
 //   读扫描位图 5×2 的 64 位（80 字节）再加 88 字节：注册时一次算好，热路径只走置位项。
 //   存储访问预计算字段（sbo_ssbo_mask / sbo_ssbo_prew / 阶段与写标记）再加 24 字节，共 13544 字节。
-_Static_assert(sizeof(void *) != 8 || sizeof(struct rp_prog) <= 13544, "rp_prog inline layout grew");
+//   C1 落位零表（#2830）再加 168 字节，共 13712 字节。
+_Static_assert(sizeof(void *) != 8 || sizeof(struct rp_prog) <= 13712, "rp_prog inline layout grew");
 static int lp_fixed_binding(const nvn_gpu_layout_ent *ent, const struct fd_stage *stage) {
     if (ent->count != 1) return 0;
     switch (ent->src_kind) {
