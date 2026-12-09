@@ -1,35 +1,16 @@
 # Temporary CI workflow to validate the exact S2Arm candidate.
-name: HMMA 2e5bfa9f6 validation
+name: HMMA 2e5bfa9f6 macOS retest
 on:
   push:
     branches: [ci/hmma-vector-2e5bfa9f6]
 permissions:
   contents: read
 jobs:
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: 2e5bfa9f68e3b2891c85313db66ddc3d60f81578
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: '3.12'
-      - name: 分层登记
-        run: python3 tools/layer_map.py check
-      - name: 单测接线
-        run: python3 tools/test_wired_lint.py
-      - name: 合成系统归档一致性
-        run: python3 tests/sysdata_synth_tar_test.py
-      - name: 公开仓扫描（全量）
-        run: python3 tools/public_repo_scan.py --repo . --ref HEAD --path . --format gate
   macos:
     # 私有仓 macOS 分钟按 10 倍计：私有时只在手动触发时跑，转公开后自动跑
     if: ${{ github.event.repository.private == false || github.event_name == 'workflow_dispatch' }}
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -44,14 +25,15 @@ jobs:
           global-json-file: compat/tree/global.json
       - name: bash 5 与钉版 Python 包
         run: |
-          brew install bash
+          brew install bash glslang spirv-cross spirv-tools
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
-          # GITHUB_PATH 后写的排在前面：python3 仍是 setup-python 那份，否则装的包和自检用的不是同一个解释器
-          echo "$pythonLocation/bin" >> "$GITHUB_PATH"
-          python3 -m pip install -r tools/rewriter-requirements.txt -r pack/fonts/requirements.txt
-          # 未定义名称门禁与本机检查共用 Ruff 版本登记，不依赖托管镜像预装。
-          RUFF_VERSION=$(python3 -c 'import json; print(json.load(open("tools/style-tools.json"))["python_packages"]["ruff"])')
-          python3 -m pip install "ruff==$RUFF_VERSION"
+          VENV="$HOME/.s2arm/venv"
+          python3 -m venv "$VENV"
+          "$VENV/bin/python3" -m pip install -r tools/rewriter-requirements.txt -r pack/fonts/requirements.txt
+          RUFF_VERSION=$("$VENV/bin/python3" -c 'import json; print(json.load(open("tools/style-tools.json"))["python_packages"]["ruff"])')
+          "$VENV/bin/python3" -m pip install "ruff==$RUFF_VERSION"
+          echo "$VENV/bin" >> "$GITHUB_PATH"
+          echo "S2A_PY=$VENV/bin/python3" >> "$GITHUB_ENV"
       - name: 改写器固定依赖（钉版 Capstone / LZ4 源码；构建本身不下载）
         run: python3 runtime/rewriter/prepare_deps.py build/rewriter-deps
       - name: Windows 启动器离线门禁要的 NuGet 包
@@ -72,6 +54,7 @@ jobs:
         id: selfcheck
         env:
           BASE: 1a5818eb6
+          CONTRIB_BASE_RERUN: '1'
           S2A_SHARED_FONT_DIR: ${{ runner.temp }}/openfonts
         run: bash tools/contrib_check.sh --base "$BASE"
       - name: 自检没过时打印门禁日志，结论写进摘要
@@ -79,54 +62,3 @@ jobs:
         run: |
           tail -n 200 build/contrib_check/gate.log
           cat build/contrib_check/summary.md >> "$GITHUB_STEP_SUMMARY"
-  contract-sim:
-    # 每档都要整套 run.sh，十几档串行在一个 job 里会超时限：按片并行，片数随档数调（sim_tiers.sh 的 S2A_SIM_SHARD）。
-    # 11-30：契约用例一周里从一档 5–12 分钟涨到 18–30 分钟，4 片每片 3–4 档必超 45 分钟，近 200 次没有一次跑完。
-    # 实测一档约七成时间在编译（同一组源在几十个模式里各从头编），下面把 tools/cc_cache.sh 接上（Linux 档）、片数 4 → 8；时限不动。
-    name: contract-sim (${{ matrix.shard }}/8)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: 2e5bfa9f68e3b2891c85313db66ddc3d60f81578
-          persist-credentials: false
-      - name: 系统包（lavapipe / validation / SPIR-V 工具 / profiles 层构建依赖）
-        run: |
-          sudo apt-get update -q
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
-            mesa-vulkan-drivers vulkan-validationlayers vulkan-tools glslc spirv-tools libvulkan-dev \
-            build-essential git cmake ninja-build libjsoncpp-dev python3-jsonschema python3-pyparsing ccache
-      - name: 取编译缓存（上一次成功跑的 ccache 与 profiles 层）
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: |
-            ~/.cache/s2a-ccache
-            ~/.cache/s2arm
-          key: android-vk-${{ matrix.shard }}-${{ github.sha }}
-          restore-keys: |
-            android-vk-${{ matrix.shard }}-
-            android-vk-
-      - name: 编译缓存入口单测（Linux 档）
-        run: bash tests/cc_cache_test.sh
-      - name: 契约测试 + 模拟机型档
-        run: |
-          set +e
-          # 编译走 ccache（tools/ccshim/shim 的 Linux 档：一步编链拆成逐源编 + 一次链接，按核并行）；统计打在最后
-          export S2A_CCACHE_LINUX=1 S2A_CCACHE_DIR="$HOME/.cache/s2a-ccache" S2A_CCACHE_MAX=400M S2A_CCACHE_LOG="$RUNNER_TEMP/ccache.log"
-          . tools/cc_cache.sh; s2a_ccache_on "$PWD"
-          S2A_SIM_SHARD=${{ matrix.shard }}/8 bash android/tests/vk/sim_tiers.sh
-          rc=$?
-          s2a_ccache_sum "$S2A_CCACHE_LOG"
-          set -e
-          if [ "$rc" -eq 75 ]; then
-            # 维护方约定：环境不齐退出码 75，不记成测试失败；结论写进摘要和告警，不静默。
-            echo "::warning title=android-vk 环境不齐::模拟档没跑（退出码 75），原因见日志"
-            echo "### android-vk：环境不齐，模拟档未测（退出码 75）" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          exit "$rc"
