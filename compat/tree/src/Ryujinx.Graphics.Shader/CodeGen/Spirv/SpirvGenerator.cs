@@ -394,7 +394,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
                     loopTargets.Add(e.Block, (context.NewBlock(), continueTarget));
 
-                    context.LoopMerge(context.GetNextLabel(mergeBlock), continueTarget, LoopControlMask.MaskNone);
+                    // Keep the HMMA K loop compact so the driver can reuse its four
+                    // packed inputs across the output accumulators each iteration.
+                    LoopControlMask control = context.CurrentFunction.Name == HelperFunctionManager.OrderedHmmaName
+                        ? LoopControlMask.DontUnroll
+                        : LoopControlMask.MaskNone;
+                    context.LoopMerge(context.GetNextLabel(mergeBlock), continueTarget, control);
                     context.Branch(context.GetFirstLabel(e.Block));
                 }
 
