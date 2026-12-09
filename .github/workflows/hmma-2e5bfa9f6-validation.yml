@@ -1,5 +1,5 @@
 # Temporary CI workflow to validate the exact S2Arm candidate.
-name: HMMA 2e5bfa9f6 macOS 15 ARM64 retest
+name: HMMA macOS focused baseline comparison
 on:
   push:
     branches: [ci/hmma-vector-2e5bfa9f6]
@@ -9,8 +9,8 @@ jobs:
   macos:
     # 私有仓 macOS 分钟按 10 倍计：私有时只在手动触发时跑，转公开后自动跑
     if: ${{ github.event.repository.private == false || github.event_name == 'workflow_dispatch' }}
-    runs-on: macos-15
-    timeout-minutes: 100
+    runs-on: macos-26
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -29,11 +29,12 @@ jobs:
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
           VENV="$HOME/.s2arm/venv"
           python3 -m venv "$VENV"
-          "$VENV/bin/python3" -m pip install -r tools/rewriter-requirements.txt -r pack/fonts/requirements.txt
+          "$VENV/bin/python3" -m pip install -r launchers/macos/requirements-runtime.txt -r pack/fonts/requirements.txt unicorn==2.1.4
           RUFF_VERSION=$("$VENV/bin/python3" -c 'import json; print(json.load(open("tools/style-tools.json"))["python_packages"]["ruff"])')
           "$VENV/bin/python3" -m pip install "ruff==$RUFF_VERSION"
           echo "$VENV/bin" >> "$GITHUB_PATH"
           echo "S2A_PY=$VENV/bin/python3" >> "$GITHUB_ENV"
+          echo "S2A_PYTHON=$VENV/bin/python3" >> "$GITHUB_ENV"
       - name: 改写器固定依赖（钉版 Capstone / LZ4 源码；构建本身不下载）
         run: python3 runtime/rewriter/prepare_deps.py build/rewriter-deps
       - name: Windows 启动器离线门禁要的 NuGet 包
@@ -49,16 +50,46 @@ jobs:
           "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "ndk;29.0.14206865" "cmake;3.31.6"
       - name: 兼容层上游基线
         run: bash compat/fetch_base.sh
-      # 托管机 3 核跑不完 runtime 钩子，也没有游戏数据和真音频设备：结果只作参考，合入判定由 linux 作业和列车门禁负责
-      - name: 贡献者自检（参考，不挡合入）
+      - name: 依次核对候选与基线的五项失败
         id: selfcheck
         env:
-          BASE: 1a5818eb6
-          CONTRIB_BASE_RERUN: '1'
           S2A_SHARED_FONT_DIR: ${{ runner.temp }}/openfonts
-        run: bash tools/contrib_check.sh --base "$BASE"
-      - name: 自检没过时打印门禁日志，结论写进摘要
-        if: ${{ failure() && steps.selfcheck.outcome == 'failure' }}
+          S2A_BASE: 1a5818eb6648cb6a6850b9975fba1d3180a76fc4
+          S2A_CANDIDATE: 2e5bfa9f68e3b2891c85313db66ddc3d60f81578
         run: |
-          tail -n 200 build/contrib_check/gate.log
-          cat build/contrib_check/summary.md >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$S2A_CANDIDATE"
+          export DOTNET="$(command -v dotnet)"
+          export S2A_REWRITER_DEPS="$PWD/build/rewriter-deps"
+          export GATE2_PAR=1 NATIVE_GATE_J=1
+          "$S2A_PY" -c 'import capstone, lz4, numpy, PIL, unicorn'
+          sw_vers
+          xcodebuild -version
+          baseline="$RUNNER_TEMP/hmma-baseline"
+          git clone --quiet --shared --no-checkout "$PWD" "$baseline"
+          git -C "$baseline" checkout --quiet --detach "$S2A_BASE"
+          test "$(git -C "$baseline" rev-parse HEAD)" = "$S2A_BASE"
+          run() {
+            local label=$1 script=$2 rc=0
+            shift 2
+            printf '::group::%s %s\n' "$label" "$script"
+            bash "$script" "$@" || rc=$?
+            printf '::endgroup::\n'
+            printf '| %s | %s | %s |\n' "$label" "$script" "$rc" >> "$GITHUB_STEP_SUMMARY"
+            printf 'Result: %s %s rc=%s\n' "$label" "$script" "$rc"
+            if [ "$rc" -ne 0 ]; then failed=1; fi
+          }
+          printf '| Revision | Check | Exit code |\n|---|---|---:|\n' >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          for label in candidate baseline; do
+            if [ "$label" = baseline ]; then
+              cd "$baseline"
+              bash services/systemdata/make_tzdata.sh --prepare-sources
+            fi
+            run "$label" tests/userenv_test.sh
+            run "$label" ohos/gate.sh
+            run "$label" tests/tensor_native_test.sh
+            run "$label" services/gate.sh
+            run "$label" runtime/gate.sh
+          done
+          exit "$failed"
