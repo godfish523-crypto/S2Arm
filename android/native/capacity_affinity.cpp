@@ -133,6 +133,14 @@ void fallback_to_mode0(int role, pid_t tid, const char *reason, int error) {
     topology_failed=true;
     for (int i=0; i<2; ++i) restore(slots[i],i,true);
 }
+// 6+2 同构两档（骁龙 8 Elite Gen 5：cpu0-5 与 cpu6-7 是同一种核、只差主频 3.63 / 4.61 GHz，算力比约 0.79）。
+// 只按核数认会把「2 大核 + 6 个小核」的中端芯片也认进来（小核算力不到大核一半），把角色和游戏线程挪到小核上；
+// 所以还要低档算力不低于高档的六成。取放核与调度节拍两处共用这一个判据。
+bool oryon_6p2(const std::set<unsigned> &tiers, size_t top_n, size_t second_n) {
+    if (tiers.size() != 2 || top_n < 2 || second_n < 6) return false;
+    return *tiers.begin() * 10u >= *tiers.rbegin() * 6u;
+}
+
 void apply(Slot &s,int role) {
   try {
     if (!s.tid || s.applied || s.external) return;
@@ -176,7 +184,7 @@ void apply(Slot &s,int role) {
     std::set<unsigned> tiers_set;
     for (const auto &c_ : cap) if (c_.capacity > 0) tiers_set.insert(c_.capacity);
     const bool consolidate_4tier = tiers_set.size() >= 4 && groups.second.size() >= 3;
-    const bool consolidate_2tier_oryon = !consolidate_4tier && tiers_set.size() == 2 && groups.second.size() >= 6 && groups.first.size() >= 2;
+    const bool consolidate_2tier_oryon = !consolidate_4tier && oryon_6p2(tiers_set, groups.first.size(), groups.second.size());
     std::vector<unsigned> oryon_fg;
     if (consolidate_2tier_oryon) {
         for (size_t idx = 2; idx < groups.second.size(); ++idx) oryon_fg.push_back(groups.second[idx]);
@@ -410,7 +418,7 @@ const ClusterPlan &cluster_plan() {
             placement_log("[s2a-capacity] 4-tier SD8G3 v4 policy: midA=%s midAll=%s little=%s (boot/load burst enabled)",
                           ids_string(plan.mid_a_cpus).c_str(), ids_string(plan.mid_all_cpus).c_str(),
                           ids_string(plan.little_cpus).c_str());
-        } else if (tiers.size() == 2 && groups.second.size() >= 6 && groups.first.size() >= 2) {
+        } else if (oryon_6p2(tiers, groups.first.size(), groups.second.size())) {
             // 2-tier Oryon 6+2 SoC (Snapdragon 8 Elite Gen 5: cpu0-5 @ 3.63GHz + cpu6-7 @ 4.61GHz Prime).
             // Steady state: light -> cpu0-1, heavy -> cpu2-5 (Prime cpu6-7 parked with 0 leaks).
             // Boot / Loading / Present-Stall / Single-Thread Saturation: unpark Prime cpu6-7 onto heavy (cpu2-7)!
