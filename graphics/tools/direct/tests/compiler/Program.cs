@@ -1191,12 +1191,16 @@ internal static unsafe class Program
             {
                 uint[] words = MemoryMarshal.Cast<byte, uint>(doc.RootElement.GetProperty("content")
                     .GetProperty("stages")[0].GetProperty("spirv").GetBytesFromBase64()).ToArray();
-                int loops = 0;
+                HashSet<uint> unsignedTypes = [], rowTypes = [];
+                int loads = 0;
                 for (int i = 5; i < words.Length; i += (int)(words[i] >> 16))
                 {
-                    if ((words[i] & 0xffff) == 246 && words[i + 3] == 2) loops++;
+                    uint op = words[i] & 0xffff;
+                    if (op == 21 && words[i + 2] == 32 && words[i + 3] == 0) unsignedTypes.Add(words[i + 1]);
+                    if (op == 23 && words[i + 3] == 4 && unsignedTypes.Contains(words[i + 2])) rowTypes.Add(words[i + 1]);
+                    if (op == 61 && rowTypes.Contains(words[i + 1])) loads++;
                 }
-                Check(loops == 1, $"NVN2 runtime HMMA: expected one ordered loop, got {loops}");
+                Check(loads == 8, $"NVN2 runtime HMMA: expected eight packed row loads, got {loads}");
             }
 
             // 控制段 +0x58 是 64、请求说 32：按 NVN2 控制段核出不一致（读的是 +0x58，不是 Switch 1 的 +0x748）

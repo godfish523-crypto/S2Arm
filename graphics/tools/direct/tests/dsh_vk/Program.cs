@@ -292,7 +292,7 @@ static class Program
         if (!ok) bad = 1;
     }
 
-    static void CheckHmmaLoop(string val, string root)
+    static void CheckHmmaVectorLoads(string val, string root)
     {
         // Synthetic Ampere program: load eight fragment words from c0, run
         // HMMA.16816.F16, then store both packed destination registers.
@@ -328,29 +328,32 @@ static class Program
         var (_, spirv, _, _) = DshCompiler.TranslateForVulkan("cs", code, ctl);
         var (_, baseline, _, _) = DshCompiler.TranslateForVulkan("cs", code, ctl, orderedHmma: false);
 
-        static (int Loops, int Barriers, int Fmas) Inspect(byte[] bytes)
+        static (int RowLoads, int Barriers, int Fmas) Inspect(byte[] bytes)
         {
             uint[] words = new uint[bytes.Length / 4];
             Buffer.BlockCopy(bytes, 0, words, 0, bytes.Length);
-            int loops = 0, barriers = 0, fmas = 0;
+            HashSet<uint> unsignedTypes = [], rowTypes = [];
+            int rowLoads = 0, barriers = 0, fmas = 0;
             for (int i = 5; i < words.Length; i += (int)(words[i] >> 16))
             {
                 uint op = words[i] & 0xffff;
-                if (op == 246 && words[i + 3] == 2) loops++; // LoopMerge DontUnroll
-                if (op == 224) barriers++;                   // ControlBarrier
-                if (op == 12 && words[i + 4] == 50) fmas++;  // GLSL.std.450 Fma
+                if (op == 21 && words[i + 2] == 32 && words[i + 3] == 0) unsignedTypes.Add(words[i + 1]);
+                if (op == 23 && words[i + 3] == 4 && unsignedTypes.Contains(words[i + 2])) rowTypes.Add(words[i + 1]);
+                if (op == 61 && rowTypes.Contains(words[i + 1])) rowLoads++; // OpLoad uvec4
+                if (op == 224) barriers++;                                    // OpControlBarrier
+                if (op == 12 && words[i + 4] == 50) fmas++;                   // GLSL.std.450 Fma
             }
-            return (loops, barriers, fmas);
+            return (rowLoads, barriers, fmas);
         }
 
         var before = Inspect(baseline);
         var after = Inspect(spirv);
-        Check("HMMA: original lowering emits two barriers and 64 FP32 FMAs",
-              before == (0, 2, 64), $"loops/barriers/FMA={before}");
-        Check("HMMA: one ordered loop, two barriers, eight FP32 FMAs in the loop body",
-              after == (1, 2, 8), $"loops/barriers/FMA={after}");
+        Check("HMMA: original lowering loads scalar fragments",
+              before == (0, 2, 64), $"vector loads/barriers/FMA={before}");
+        Check("HMMA: eight four-word loads, two barriers and 64 ordered FP32 FMAs",
+              after == (8, 2, 64), $"vector loads/barriers/FMA={after}");
 
-        string path = Path.Combine(root, "hmma-loop.spv");
+        string path = Path.Combine(root, "hmma-vector.spv");
         File.WriteAllBytes(path, spirv);
         File.WriteAllBytes(Path.Combine(root, "hmma-original.spv"), baseline);
         var start = new ProcessStartInfo(val) { RedirectStandardError = true };
@@ -368,7 +371,7 @@ static class Program
         NativeLibrary.SetDllImportResolver(typeof(NxgalSpvCross).Assembly, (name, asm, path) => name == "dsx" ? NativeLibrary.Load(dsx) : IntPtr.Zero);
         Directory.CreateDirectory(tables); Directory.CreateDirectory(outDir);
         File.WriteAllText(Path.Combine(tables, "shader_facts.tsv"), ""); File.WriteAllText(Path.Combine(tables, "shader_pairs.tsv"), "");
-        CheckHmmaLoop(val, root);
+        CheckHmmaVectorLoads(val, root);
         var xc = new CliSpvCross(args[0], root);
         var keys = new List<(string Key, string Stage, byte[] Code, byte[] Ctl)>();
         foreach (var (stage, code, ctl) in Fixtures())
