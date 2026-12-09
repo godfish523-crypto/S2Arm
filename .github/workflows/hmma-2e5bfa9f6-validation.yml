@@ -1,5 +1,5 @@
 # Temporary CI workflow to validate the exact S2Arm candidate.
-name: HMMA macOS focused baseline comparison
+name: HMMA macOS targeted retest
 on:
   push:
     branches: [ci/hmma-vector-2e5bfa9f6]
@@ -10,7 +10,7 @@ jobs:
     # 私有仓 macOS 分钟按 10 倍计：私有时只在手动触发时跑，转公开后自动跑
     if: ${{ github.event.repository.private == false || github.event_name == 'workflow_dispatch' }}
     runs-on: macos-26
-    timeout-minutes: 180
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -90,6 +90,6 @@ jobs:
             run "$label" ohos/gate.sh
             run "$label" tests/tensor_native_test.sh
             run "$label" services/gate.sh
-            run "$label" runtime/gate.sh
+            GATE_ONLY="nvn_ounce_prefetch nvn_linear_limit" run "$label" runtime/gate.sh
           done
           exit "$failed"
