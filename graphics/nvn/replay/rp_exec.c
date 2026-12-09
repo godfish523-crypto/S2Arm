@@ -85,7 +85,7 @@ static int g_hot_mode = -1; static unsigned g_hot_k;
 //   鸿蒙剖析里这一条指令约占回放线程 4.4%（f2c-prof7）。丢几次计数只让重读早晚几次，不影响对错。
 static int hot_mode(void) {
     const unsigned k = __atomic_load_n(&g_hot_k, __ATOMIC_RELAXED); __atomic_store_n(&g_hot_k, k + 1, __ATOMIC_RELAXED);
-    if (g_hot_mode < 0 || !(k & 4095)) g_hot_mode = nvn_plat_flag("nvk_hot_cheap", 0) != 0;
+    if (g_hot_mode < 0 || !(k & 4095)) g_hot_mode = nvn_plat_flag("nvk_hot_cheap", 1) != 0;
     return g_hot_mode;
 }
 void rp_hot_test_reset(void) { g_hot_mode = -1; }   // 用例：换档后立刻重读

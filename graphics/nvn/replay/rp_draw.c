@@ -1227,7 +1227,7 @@ static void drv2_store(const drv2_key *k, const nvn_gpu_slice *sl) {
 //   等价判据：构造出的 b[] 与整组重做逐项相同（2 量它）。会错的条件：某项的内容由不在上面这些条件里的状态决定。
 static int g_bind_part_dirty[RP_PROG_STAGES]; static uint64_t g_bp[4];   // g_bp：沿用项、重做项、比对项、不等项
 void rp_bind_part_stats(uint64_t w[4]) { for (int i = 0; i < 4; i++) w[i] = __atomic_load_n(&g_bp[i], __ATOMIC_RELAXED); }
-static int bind_part_mode(void) { static int v = -1; static unsigned k; if (v < 0 || !(++k & 255)) v = nvn_plat_flag("nvk_bind_part", 0); return v; }
+static int bind_part_mode(void) { static int v = -1; static unsigned k; if (v < 0 || !(++k & 255)) v = nvn_plat_flag("nvk_bind_part", 1); return v; }
 #define g_bind_keep (R->bind_keep)
 #define g_pipe_set  (R->pipe_set)   // 这一笔：阶段的绑定状态没变（rp_draw 在换管线之前取）；这一笔重设过管线
 // 读数（随 nvk_diag 的 GPUTIME 位）：整组重建分两块——[0] 含暂存与构造的总时间、[1] 其中交给后端 nvn_gpu_bind 的时间、[2] 重建次数
@@ -1274,7 +1274,7 @@ static int g_log_left;   // 逐笔日志还剩几行（调试开关 nvk_drawlog�
 // nvk_misc_fast（缺省 0，#324）：回放线程零碎开销根修（索引解析合批 / 同环境复用、超集自采样判定缓存）。
 static int g_misc_fast = -1; static unsigned g_misc_fast_k;
 static inline int draw_misc_fast(void) {
-    if (g_misc_fast < 0 || !(++g_misc_fast_k & 255)) g_misc_fast = nvn_plat_flag("nvk_misc_fast", 0) != 0;
+    if (g_misc_fast < 0 || !(++g_misc_fast_k & 255)) g_misc_fast = nvn_plat_flag("nvk_misc_fast", 1) != 0;
     return g_misc_fast;
 }
 static struct { int ok; uint64_t addr, len; nvn_gpu_buf buf; uint64_t off; struct sm_env e; } g_ib_c;

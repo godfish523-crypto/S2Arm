@@ -411,7 +411,7 @@ void rp_pass_note_draw(int note) {
 // 管线形状跟着走（pipe_shape / rp_draw 取管线都看 rp_pass_ds_attached），不挂深度的通道用无深度格式的管线。
 // 通道里后来有一笔要用、或要在通道里清深度，先收通道，下一次开通道照常挂上——没挂的那一段没碰过深度，存储里的内容还是对的。
 // rp_draw 在 rp_pass_begin 之前调 rp_pass_ds_next。
-static int ds_none_on(void) { static int v = -1; if (v < 0) v = nvn_plat_flag("nvk_ds_none", 0) != 0; return v; }
+static int ds_none_on(void) { static int v = -1; if (v < 0) v = nvn_plat_flag("nvk_ds_none", 1) != 0; return v; }
 // 诊断开关 nvk_diag_fs_dontcare（缺省 0，只在测量构建里开，画面可能错）：开通道那一笔像全屏一笔（3–4 顶点、非索引、不混合）时，
 // 它写满四个通道的颜色附件不载入（DONTCARE），量「颜色载入」里全屏后处理那一截值多少。还没证明这一笔盖满整张，所以只是上限。
 void rp_pass_fs_next(int cand, uint32_t color_write_mask) { P.fs_next = cand; P.fs_mask = color_write_mask; }
@@ -557,8 +557,8 @@ static int g_fl_park = -1, g_fl_area = -1;
 void rp_pass_flags_refresh(void) {
     g_fl_park = nvn_plat_flag("nvk_clear_park", 1) != 0;
     g_fl_area = nvn_plat_flag("nvk_pass_area", 1) != 0;
-    g_plan_full = nvn_plat_flag("nvk_pass_plan_full", 0) != 0;
-    g_fl_misc = nvn_plat_flag("nvk_misc_fast", 0) != 0;
+    g_plan_full = nvn_plat_flag("nvk_pass_plan_full", 1) != 0;
+    g_fl_misc = nvn_plat_flag("nvk_misc_fast", 1) != 0;
     if (g_fl_misc) {
         g_fl_diag_load = nvn_plat_flag("nvk_diag_load_dontcare", 0) != 0;
         g_fl_diag_store = nvn_plat_flag("nvk_diag_store_dontcare", 0) != 0;
