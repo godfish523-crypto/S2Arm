@@ -242,8 +242,9 @@ bool sampling=false;
 uintptr_t sampler_generation=0;
 static std::atomic<uint64_t> g_cap_present_cnt{0};
 static std::atomic<uint64_t> g_cap_last_present_ns{0};
-static std::atomic<bool> g_cap_wide_active{true};
-static std::atomic<bool> g_cap_fast_poll{true};
+// 只有 4 档 / 6+2 两档计划的调度节拍会写这两个量；其他设备上必须保持 false，否则放置核对永远跳过、采样一直 350 ms 快轮询
+static std::atomic<bool> g_cap_wide_active{false};
+static std::atomic<bool> g_cap_fast_poll{false};
 
 static uint64_t cap_mono_ns() {
     struct timespec ts;
