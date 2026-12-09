@@ -22,6 +22,7 @@ typedef NSView S2AWebView;
 #include <stdlib.h>
 #include "../runtime/src/native.h"   // 相对路径：Mac 宿主的头文件路径没有 runtime/src（同 ldn_lan.m）
 #include "s2a_web_page.h"
+#include "s2a_loadprog.h"   // s2a_load_first_frame：页面显示即画面已有内容，首启加载页收起
 
 static NSString *const SHIM = @R"JS(
 (function () {
@@ -435,6 +436,9 @@ CGRect s2a_ios_game_area(void) __attribute__((weak_import));    // ios/play_layo
 - (void)showPage {
     if (_closed || _shown) return;
     _shown = YES; [self setHiddenState:NO];
+    // 页面真显示 = 游戏画面上已有内容，同首帧上屏：告诉加载模型，首启加载页收起（它压在根视图最上层、等首帧才淡出）。
+    //   12-08 真机：条款页在游戏首帧之前打开，被首启加载页压住看不见、虚拟手柄也在加载页下面按不到；游戏等玩家确认、加载页等首帧，卡死
+    s2a_load_first_frame(now_ns());
 #if !TARGET_OS_IPHONE
     [self.window makeFirstResponder:_web];   // 焦点元素的 :focus 样式只在窗口焦点视图里生效（游戏的键盘监听照样收键）
 #endif

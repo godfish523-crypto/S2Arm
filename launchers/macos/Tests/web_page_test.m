@@ -8,6 +8,8 @@
 //   ⑥ s2a_host_web_close 收起 → 页面视图离开窗口、不回调
 //   ⑦ 无人值守（S2A_AUTOPLAY=1）返回 0；验收开关 S2A_WEB_PAGE_UI=1 照开
 //   ⑧ 文档里没有的文件 → 404（页面 fetch 读到 404 后回消息 "status:404"）；文档里有的 → 200
+//   ⑨ 页面真显示 = 游戏画面上已有内容：通知加载模型（s2a_load_first_frame）一次，首启加载页收起、页面和虚拟手柄露出来
+//      （12-08 真机：条款页在首帧之前打开，压在首启加载页下面看不见，游戏等确认、加载页等首帧，卡死）。开局隐藏的页不算，show 后才算
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <stdio.h>
@@ -15,6 +17,9 @@
 #include <objc/message.h>
 #include "../../../runtime/src/web_page.c"
 #import "../../../ios/web_page.m"
+static int g_first_content;   // ⑨ 加载模型桩：页面显示时被告知「画面上已有内容」的次数
+void s2a_load_first_frame(uint64_t now) { (void)now; g_first_content++; }
+uint64_t now_ns(void) { return 0; }
 
 static int bad;
 static void ck(int ok, const char *what) { printf("%s %s\n", ok ? "通" : "不通", what); if (!ok) bad++; }
@@ -67,6 +72,7 @@ int main(void) {
 
         ck(open_page(1, @"sub/terms.html", NO) == 1, "① 打开返回 1");
         ck(wait_for(^{ return loaded(); }, 5), "① 页面加载完");
+        ck(g_first_content == 1, "⑨ 页面显示 → 告诉加载模型画面上已有内容 1 次（首启加载页收起，页面不被压在下面）");
         ck(g_box.superview == view, "① 网页视图挂在游戏窗口的内容视图上");
         press(1);
         ck(wait_for(^{ return g_ended; }, 3) && g_reason == 4 && g_url[0] == 0 && g_id == 1, "① 按 A → 页面 close() → 原因 4、无最后 URL");
@@ -86,11 +92,14 @@ int main(void) {
         press(2);
         ck(wait_for(^{ return g_ended; }, 3) && g_reason == 1, "④ 首页按 B → 原因 1");
 
+        int ff0 = g_first_content;
         ck(open_page(5, @"hidden.html", YES) == 1, "⑤ 开局隐藏打开");
         wait_for(^{ return loaded(); }, 5); spin(0.2);
         press(1); spin(0.3);
         ck(g_msgs.count == 0 && g_box.alphaValue == 0, "⑤ 隐藏时按 A 不进页面、视图透明");
+        ck(g_first_content == ff0, "⑨ 开局隐藏打开不告诉加载模型（页面看不见）");
         s2a_host_web_show(5); spin(0.3);
+        ck(g_first_content == ff0 + 1, "⑨ 开局隐藏的页 show 后才告诉加载模型（隐藏时不算）");
         ck(g_box.alphaValue == 1, "⑤ show 后显示");
         press(1);
         ck(wait_for(^{ return (int)[g_msgs containsObject:@"pressed"]; }, 3), "⑤ show 后按 A → 页面收到");
