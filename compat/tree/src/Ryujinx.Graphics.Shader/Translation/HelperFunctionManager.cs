@@ -7,15 +7,24 @@ namespace Ryujinx.Graphics.Shader.Translation
 {
     class HelperFunctionManager
     {
+        internal const string OrderedHmmaName = "dmsh_hmma16816_f16_ordered";
+
         private readonly List<Function> _functionList;
         private readonly Dictionary<int, int> _functionIds;
         private readonly ShaderStage _stage;
+        private readonly bool _orderedHmma;
 
         public HelperFunctionManager(List<Function> functionList, ShaderStage stage)
+            : this(functionList, stage, orderedHmma: false)
+        {
+        }
+
+        public HelperFunctionManager(List<Function> functionList, ShaderStage stage, bool orderedHmma)
         {
             _functionList = functionList;
             _functionIds = new Dictionary<int, int>();
             _stage = stage;
+            _orderedHmma = orderedHmma;
         }
 
         public int AddFunction(Function function)
@@ -173,7 +182,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, "ConvertFloatToDouble", false, 1, 2);
         }
 
-        private static Function GenerateFunction(HelperFunctionName functionName, int id)
+        private Function GenerateFunction(HelperFunctionName functionName, int id)
         {
             return functionName switch
             {
@@ -181,7 +190,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 HelperFunctionName.SharedAtomicMinS32 => GenerateSharedAtomicSigned(id, isMin: true),
                 HelperFunctionName.SharedStore8 => GenerateSharedStore8(id),
                 HelperFunctionName.SharedStore16 => GenerateSharedStore16(id),
-                HelperFunctionName.Hmma16816F16 => GenerateHmma16816F16(id),
+                HelperFunctionName.Hmma16816F16 => _orderedHmma ? GenerateOrderedHmma(id) : GenerateHmma16816F16(id),
                 _ => throw new ArgumentException($"Invalid function name {functionName}"),
             };
         }
@@ -205,6 +214,23 @@ namespace Ryujinx.Graphics.Shader.Translation
             return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, $"SharedAtomic{(isMin ? "Min" : "Max")}_{id}", true, 2, 0);
         }
 
+        private static void StoreHmmaFragments(EmitterContext context, int id, Operand bse, Operand g, Operand g8, Operand t)
+        {
+            Operand At(Operand row, int word) => context.IAdd(bse, context.IAdd(context.ShiftLeft(row, Const(3)), context.IAdd(t, Const(word))));
+
+            context.Store(StorageKind.SharedMemory, id, At(g, 0), Argument(2));
+            context.Store(StorageKind.SharedMemory, id, At(g8, 0), Argument(3));
+            context.Store(StorageKind.SharedMemory, id, At(g, 4), Argument(4));
+            context.Store(StorageKind.SharedMemory, id, At(g8, 4), Argument(5));
+            context.Store(StorageKind.SharedMemory, id, context.IAdd(Const(128), At(g, 0)), Argument(6));
+            context.Store(StorageKind.SharedMemory, id, context.IAdd(Const(128), At(g, 4)), Argument(7));
+
+            Operand Ct(Operand row) => context.IAdd(bse, context.IAdd(Const(192), context.IAdd(context.ShiftLeft(row, Const(2)), t)));
+
+            context.Store(StorageKind.SharedMemory, id, Ct(g), Argument(8));
+            context.Store(StorageKind.SharedMemory, id, Ct(g8), Argument(9));
+        }
+
         // Reference port: Ampere HMMA.16816 with an f16 accumulator, D (16 x 8) = A (16 x 16) * B (16 x 8) + C, for one warp (Metal SIMD-group). In: the lane, the word
         // offset of this subgroup's 256-word block of the scratch shared memory `id`, A (4 words), B (2), C (2); returns D's first word, the second through the out argument. Fragments (PTX mma.m16n8k16): lane L, g = L / 4,
         // t = L % 4; A word r: row g + 8 (r & 1), k 2t + 8 (r >> 1) and + 1; B word r: k 2t + 8 r and + 1 of column g; C / D word r: row g + 8 r, columns 2t, 2t + 1.
@@ -220,20 +246,8 @@ namespace Ryujinx.Graphics.Shader.Translation
             Operand g = context.ShiftRightU32(lane, Const(2));
             Operand t = context.BitwiseAnd(lane, Const(3));
 
-            Operand At(Operand row, int word) => context.IAdd(bse, context.IAdd(context.ShiftLeft(row, Const(3)), context.IAdd(t, Const(word))));
             Operand g8 = context.IAdd(g, Const(8));
-
-            context.Store(StorageKind.SharedMemory, id, At(g, 0), Argument(2));
-            context.Store(StorageKind.SharedMemory, id, At(g8, 0), Argument(3));
-            context.Store(StorageKind.SharedMemory, id, At(g, 4), Argument(4));
-            context.Store(StorageKind.SharedMemory, id, At(g8, 4), Argument(5));
-            context.Store(StorageKind.SharedMemory, id, context.IAdd(Const(128), At(g, 0)), Argument(6));
-            context.Store(StorageKind.SharedMemory, id, context.IAdd(Const(128), At(g, 4)), Argument(7));
-
-            Operand Ct(Operand row) => context.IAdd(bse, context.IAdd(Const(192), context.IAdd(context.ShiftLeft(row, Const(2)), t)));
-
-            context.Store(StorageKind.SharedMemory, id, Ct(g), Argument(8));
-            context.Store(StorageKind.SharedMemory, id, Ct(g8), Argument(9));
+            StoreHmmaFragments(context, id, bse, g, g8, t);
 
             context.SubgroupBarrier();
 
@@ -271,6 +285,74 @@ namespace Ryujinx.Graphics.Shader.Translation
             context.Return(d[0]);
 
             return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, "dmsh_hmma16816_f16", true, 10, 1);
+        }
+
+        private static Function GenerateOrderedHmma(int id)
+        {
+            EmitterContext context = new();
+
+            Operand lane = Argument(0);
+            Operand bse = Argument(1);
+            Operand g = context.ShiftRightU32(lane, Const(2));
+            Operand t = context.BitwiseAnd(lane, Const(3));
+
+            Operand g8 = context.IAdd(g, Const(8));
+            StoreHmmaFragments(context, id, bse, g, g8, t);
+
+            context.SubgroupBarrier();
+
+            Operand rowBase = context.IAdd(bse, context.ShiftLeft(g, Const(3)));
+            Operand columnBase = context.IAdd(bse, context.IAdd(Const(128), context.ShiftLeft(t, Const(4))));
+
+            Operand c0 = Argument(8);
+            Operand c1 = Argument(9);
+            Operand[] acc =
+            [
+                context.UnpackHalf2x16Low(c0), context.UnpackHalf2x16High(c0),
+                context.UnpackHalf2x16Low(c1), context.UnpackHalf2x16High(c1),
+            ];
+
+            // Iterate over packed K in ascending order. Each accumulator still
+            // consumes the low half before the high half and is rounded only at the end.
+            // Sharing the two A rows and two B columns within an iteration keeps the
+            // working set small and preserves the surrounding scratch barriers.
+            Operand k = context.Copy(Const(0));
+            Operand loop = Label();
+            context.MarkLabel(loop);
+
+            Operand a0 = context.Load(StorageKind.SharedMemory, id, context.IAdd(rowBase, k));
+            Operand a1 = context.Load(StorageKind.SharedMemory, id, context.IAdd(rowBase, context.IAdd(k, Const(64))));
+            Operand b0 = context.Load(StorageKind.SharedMemory, id, context.IAdd(columnBase, k));
+            Operand b1 = context.Load(StorageKind.SharedMemory, id, context.IAdd(columnBase, context.IAdd(k, Const(8))));
+            Operand[] aLow = [context.UnpackHalf2x16Low(a0), context.UnpackHalf2x16Low(a1)];
+            Operand[] aHigh = [context.UnpackHalf2x16High(a0), context.UnpackHalf2x16High(a1)];
+            Operand[] bLow = [context.UnpackHalf2x16Low(b0), context.UnpackHalf2x16Low(b1)];
+            Operand[] bHigh = [context.UnpackHalf2x16High(b0), context.UnpackHalf2x16High(b1)];
+
+            for (int row = 0; row < 2; row++)
+            {
+                for (int col = 0; col < 2; col++)
+                {
+                    Operand accumulator = acc[row * 2 + col];
+                    Operand low = context.FPFusedMultiplyAdd(aLow[row], bLow[col], accumulator);
+                    context.Copy(accumulator, context.FPFusedMultiplyAdd(aHigh[row], bHigh[col], low));
+                }
+            }
+
+            context.Copy(k, context.IAdd(k, Const(1)));
+            context.BranchIfTrue(loop, context.ICompareLessUnsigned(k, Const(8)));
+
+            Operand d0 = context.PackHalf2x16(acc[0], acc[1]);
+            Operand d1 = context.PackHalf2x16(acc[2], acc[3]);
+
+            // The next HMMA of this subgroup overwrites the block: every lane has read it by then
+            context.SubgroupBarrier();
+
+            context.Copy(Argument(10), d1);
+
+            context.Return(d0);
+
+            return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, OrderedHmmaName, true, 10, 1);
         }
 
         private static Function GenerateSharedStore8(int id)
