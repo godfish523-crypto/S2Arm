@@ -88,7 +88,7 @@ def run(*argv, runtime=False):
 
 def helper_source(path, name):
     glsl = run(XC, path, '--version', '450', '--vulkan-semantics')
-    tile, = re.findall(r'^shared uint \w+\[\d+\];$', glsl, re.MULTILINE)
+    tile, = re.findall(r'^shared (?:uint|uvec4) \w+\[\d+\];$', glsl, re.MULTILINE)
     helper, = re.findall(r'^int ' + re.escape(name) + r'\([^\n]+\)\n\{[\s\S]*?^\}', glsl, re.MULTILINE)
     # lavapipe can use subgroups smaller than an NV warp. All 32 invocations
     # call the helper uniformly in this fixture. Widen only synchronization
@@ -100,15 +100,27 @@ def helper_source(path, name):
     return tile + '\n' + helper
 
 
-def reverse_first_pair(source):
-    # Preserve operation count and operands. Exchange the first accumulator's
-    # low and high products before they feed the same two FP32 FMA instructions.
-    pattern = (r'(?m)^(\s*float (\w+) = fma\()(\w+, \w+)(, \w+\);\n'
-               r'\s*float \w+ = fma\()(\w+, \w+)(, \2\);)')
-    source, count = re.subn(pattern, r'\1\5\4\3\6', source, count=1)
-    if count != 1:
-        raise RuntimeError('ordered HMMA negative control: two chained FMAs not found')
-    return source
+def swap_cancellation_pair(module, helper):
+    """Exchange the two products for packed K=1 of the first accumulator."""
+    tool_dir = Path(VAL).resolve().parent
+    dis = shutil.which('spirv-dis') or tool_dir / 'spirv-dis'
+    assembler = shutil.which('spirv-as') or tool_dir / 'spirv-as'
+    lines = run(dis, module).splitlines()
+    start = next(i for i, line in enumerate(lines) if re.match(
+        r'^\s*%' + re.escape(helper) + r' = OpFunction ', line))
+    end = next(i for i in range(start+1, len(lines)) if 'OpFunctionEnd' in lines[i])
+    first, second = [i for i in range(start+1, end) if ' Fma ' in lines[i]][8:10]
+    low, high = lines[first].split(), lines[second].split()
+    if high[-1] != low[0]:
+        raise RuntimeError('HMMA negative control must preserve the accumulator dependency')
+    low[-3:-1], high[-3:-1] = high[-3:-1], low[-3:-1]
+    lines[first:second+1] = [*lines[first+1:second], ' '.join(low), ' '.join(high)]
+    assembly = work / 'hmma-swapped.spvasm'
+    changed = assembly.with_suffix('.spv')
+    assembly.write_text('\n'.join(lines) + '\n')
+    run(assembler, '--target-env', 'vulkan1.1', assembly, '-o', changed)
+    run(VAL, '--target-env', 'vulkan1.1', changed)
+    return changed
 
 
 def compile_case(tag, source, name):
@@ -123,10 +135,12 @@ def compile_case(tag, source, name):
 original_name = 'dmsh_hmma16816_f16'
 ordered_name = 'dmsh_hmma16816_f16_ordered'
 original = helper_source(work / 'hmma-original.spv', original_name)
-ordered = helper_source(work / 'hmma-loop.spv', ordered_name)
+vector_module = work / 'hmma-vector.spv'
+ordered = helper_source(vector_module, ordered_name)
+swapped = helper_source(swap_cancellation_pair(vector_module, ordered_name), ordered_name)
 modules = [compile_case('hmma-readback-original', original, original_name),
            compile_case('hmma-readback-ordered', ordered, ordered_name),
-           compile_case('hmma-readback-swapped', reverse_first_pair(ordered), ordered_name)]
+           compile_case('hmma-readback-swapped', swapped, ordered_name)]
 
 includes = []
 # Keep the host libc separate from the Android NDK when using its Vulkan headers.

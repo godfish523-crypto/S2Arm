@@ -190,7 +190,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 HelperFunctionName.SharedAtomicMinS32 => GenerateSharedAtomicSigned(id, isMin: true),
                 HelperFunctionName.SharedStore8 => GenerateSharedStore8(id),
                 HelperFunctionName.SharedStore16 => GenerateSharedStore16(id),
-                HelperFunctionName.Hmma16816F16 => _orderedHmma ? GenerateOrderedHmma(id) : GenerateHmma16816F16(id),
+                HelperFunctionName.Hmma16816F16 => _orderedHmma ? GenerateVectorHmma(id) : GenerateHmma16816F16(id),
                 _ => throw new ArgumentException($"Invalid function name {functionName}"),
             };
         }
@@ -287,72 +287,10 @@ namespace Ryujinx.Graphics.Shader.Translation
             return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, "dmsh_hmma16816_f16", true, 10, 1);
         }
 
-        private static Function GenerateOrderedHmma(int id)
+        private static Function GenerateVectorHmma(int id)
         {
-            EmitterContext context = new();
-
-            Operand lane = Argument(0);
-            Operand bse = Argument(1);
-            Operand g = context.ShiftRightU32(lane, Const(2));
-            Operand t = context.BitwiseAnd(lane, Const(3));
-
-            Operand g8 = context.IAdd(g, Const(8));
-            StoreHmmaFragments(context, id, bse, g, g8, t);
-
-            context.SubgroupBarrier();
-
-            Operand rowBase = context.IAdd(bse, context.ShiftLeft(g, Const(3)));
-            Operand columnBase = context.IAdd(bse, context.IAdd(Const(128), context.ShiftLeft(t, Const(4))));
-
-            Operand c0 = Argument(8);
-            Operand c1 = Argument(9);
-            Operand[] acc =
-            [
-                context.UnpackHalf2x16Low(c0), context.UnpackHalf2x16High(c0),
-                context.UnpackHalf2x16Low(c1), context.UnpackHalf2x16High(c1),
-            ];
-
-            // Iterate over packed K in ascending order. Each accumulator still
-            // consumes the low half before the high half and is rounded only at the end.
-            // Sharing the two A rows and two B columns within an iteration keeps the
-            // working set small and preserves the surrounding scratch barriers.
-            Operand k = context.Copy(Const(0));
-            Operand loop = Label();
-            context.MarkLabel(loop);
-
-            Operand a0 = context.Load(StorageKind.SharedMemory, id, context.IAdd(rowBase, k));
-            Operand a1 = context.Load(StorageKind.SharedMemory, id, context.IAdd(rowBase, context.IAdd(k, Const(64))));
-            Operand b0 = context.Load(StorageKind.SharedMemory, id, context.IAdd(columnBase, k));
-            Operand b1 = context.Load(StorageKind.SharedMemory, id, context.IAdd(columnBase, context.IAdd(k, Const(8))));
-            Operand[] aLow = [context.UnpackHalf2x16Low(a0), context.UnpackHalf2x16Low(a1)];
-            Operand[] aHigh = [context.UnpackHalf2x16High(a0), context.UnpackHalf2x16High(a1)];
-            Operand[] bLow = [context.UnpackHalf2x16Low(b0), context.UnpackHalf2x16Low(b1)];
-            Operand[] bHigh = [context.UnpackHalf2x16High(b0), context.UnpackHalf2x16High(b1)];
-
-            for (int row = 0; row < 2; row++)
-            {
-                for (int col = 0; col < 2; col++)
-                {
-                    Operand accumulator = acc[row * 2 + col];
-                    Operand low = context.FPFusedMultiplyAdd(aLow[row], bLow[col], accumulator);
-                    context.Copy(accumulator, context.FPFusedMultiplyAdd(aHigh[row], bHigh[col], low));
-                }
-            }
-
-            context.Copy(k, context.IAdd(k, Const(1)));
-            context.BranchIfTrue(loop, context.ICompareLessUnsigned(k, Const(8)));
-
-            Operand d0 = context.PackHalf2x16(acc[0], acc[1]);
-            Operand d1 = context.PackHalf2x16(acc[2], acc[3]);
-
-            // The next HMMA of this subgroup overwrites the block: every lane has read it by then
-            context.SubgroupBarrier();
-
-            context.Copy(Argument(10), d1);
-
-            context.Return(d0);
-
-            return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, OrderedHmmaName, true, 10, 1);
+            // Vulkan emits this helper directly so each aligned row can be loaded as one uvec4.
+            return new Function([], OrderedHmmaName, true, 10, 1) { HmmaVectorScratch = id };
         }
 
         private static Function GenerateSharedStore8(int id)

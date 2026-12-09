@@ -737,3 +737,4 @@
 20261208-0741-maxwell-prmt.patch
 20261208-1440-ldn-connect-event-order.patch
 20261209-1522-hmma-ordered-inner-loop.patch
+20261209-1714-hmma-vector-row-loads.patch

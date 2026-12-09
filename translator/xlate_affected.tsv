@@ -32079,3 +32079,4 @@ step	f66e7f1c9e5b05db	4849a6681ca7d29b	159	着色器外层重卷（OuterReroll.c
 key	4849a6681ca7d29b	a7e735ebdd1075b2
 step	4849a6681ca7d29b	682551e2f7e995b1	3	Maxwell PRMT 四个发射入口（原为未实现桩、整支拒收）：3 款 76705 键新旧各翻一遍，变了 0 键（PRMT 着色器原先整支拒收、不在库里）
 step	682551e2f7e995b1	5acbc35b03864c7f	0	Vulkan HMMA 有序内积循环。合成夹具覆盖旧路径逐字节对照，本轮未扫描游戏着色器库，不登记受影响键。
+step	5acbc35b03864c7f	a3fd3b3d7cace86f	0	Vulkan HMMA 预取对齐四字片段。本轮未扫描游戏着色器库，不登记受影响键。
