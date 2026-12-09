@@ -352,6 +352,7 @@ static class Program
 
         string path = Path.Combine(root, "hmma-loop.spv");
         File.WriteAllBytes(path, spirv);
+        File.WriteAllBytes(Path.Combine(root, "hmma-original.spv"), baseline);
         var start = new ProcessStartInfo(val) { RedirectStandardError = true };
         foreach (string arg in new[] { "--target-env", "vulkan1.1", path }) start.ArgumentList.Add(arg);
         using var process = Process.Start(start);
