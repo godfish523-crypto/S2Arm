@@ -411,7 +411,7 @@ void rp_pass_note_draw(int note) {
 // 管线形状跟着走（pipe_shape / rp_draw 取管线都看 rp_pass_ds_attached），不挂深度的通道用无深度格式的管线。
 // 通道里后来有一笔要用、或要在通道里清深度，先收通道，下一次开通道照常挂上——没挂的那一段没碰过深度，存储里的内容还是对的。
 // rp_draw 在 rp_pass_begin 之前调 rp_pass_ds_next。
-static int ds_none_on(void) { static int v = -1; if (v < 0) v = nvn_plat_flag("nvk_ds_none", 1) != 0; return v; }
+static int ds_none_on(void) { static int v = -1; if (v < 0) v = nvn_plat_flag("nvk_ds_none", 0) != 0; return v; }
 // 诊断开关 nvk_diag_fs_dontcare（缺省 0，只在测量构建里开，画面可能错）：开通道那一笔像全屏一笔（3–4 顶点、非索引、不混合）时，
 // 它写满四个通道的颜色附件不载入（DONTCARE），量「颜色载入」里全屏后处理那一截值多少。还没证明这一笔盖满整张，所以只是上限。
 void rp_pass_fs_next(int cand, uint32_t color_write_mask) { P.fs_next = cand; P.fs_mask = color_write_mask; }
