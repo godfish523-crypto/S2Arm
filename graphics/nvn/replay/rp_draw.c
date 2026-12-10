@@ -1204,6 +1204,14 @@ enum { C1_SLAB_BYTES = 1 << 20, C1_SLAB_MAX = 8 };
 struct c1_slab { nvn_gpu_buf buf; uint8_t *cpu; uint32_t used; };
 static struct c1_slab g_c1_slabs[C1_SLAB_MAX]; static int g_c1_nslab;
 static _Atomic uint64_t g_c1_epoch = 1;   // 会话代号：收尾 release slab 时 +1，程序里旧 buf/off 整体失效
+// 真机读数：C1 落进零表（slab）的次数，第 1、2、4、8… 次各记一行（只回放线程调，不用原子）。判「C1 零表确实在用」看这一行
+static uint64_t g_c1_land_n;
+static void c1_land_note(void) {
+    const uint64_t n = ++g_c1_land_n;
+    if (n & (n - 1)) return;
+    char b[160]; snprintf(b, sizeof b, "C1 零表落位：第 %llu 次（零表 %d 块）", (unsigned long long)n, g_c1_nslab);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", b);
+}
 #ifdef S2A_GPU_LAND_TEST
 int rp_test_c1_slab_max = C1_SLAB_MAX;
 static uint64_t g_c1_slab_creates, g_c1_slab_tries;
@@ -1247,7 +1255,7 @@ static int c1_slab_copy(const uint8_t *src, uint32_t bytes, nvn_gpu_buf *buf, ui
         const uint64_t o = ((uint64_t)s->used + align - 1) & ~(uint64_t)(align - 1);
         if (o + need <= C1_SLAB_BYTES) {
             memcpy(s->cpu + o, src, bytes); memset(s->cpu + o + bytes, 0, need - bytes);
-            *buf = s->buf; *off = o; s->used = (uint32_t)(o + need); return 1;
+            *buf = s->buf; *off = o; s->used = (uint32_t)(o + need); c1_land_note(); return 1;
         }
     }
     if (g_c1_nslab >= c1_slab_cap()) return 0;
@@ -1262,6 +1270,7 @@ static int c1_slab_copy(const uint8_t *src, uint32_t bytes, nvn_gpu_buf *buf, ui
 #ifdef S2A_GPU_LAND_TEST
     g_c1_slab_creates++;
 #endif
+    c1_land_note();
     return 1;
 }
 static int c1_buf_get(nvn_gpu_cmd c, const struct rp_prog *pg, int st, nvn_gpu_slice *sl) {
@@ -1310,6 +1319,7 @@ static void c1_reset(void) {   // 会话收尾：slab 释放，epoch++ 让所有
 #ifdef S2A_GPU_LAND_TEST
     g_c1_slab_creates = 0; g_c1_slab_tries = 0; g_c1_owner_set = 0;
 #endif
+    g_c1_land_n = 0;
 }
 #ifdef S2A_GPU_LAND_TEST
 int rp_test_c1_buf(nvn_gpu_cmd c, const struct rp_prog *pg, int st, nvn_gpu_slice *sl) { return c1_buf_get(c, pg, st, sl); }
