@@ -86,6 +86,9 @@ jobs:
               cd "$baseline"
               bash services/systemdata/make_tzdata.sh --prepare-sources
             fi
+            . tools/_timeout.sh
+            test "$(command -v timeout)" -ef "$PWD/tools/bin/timeout"
+            timeout 5 true
             run "$label" tests/userenv_test.sh
             run "$label" ohos/gate.sh
             run "$label" tests/tensor_native_test.sh
