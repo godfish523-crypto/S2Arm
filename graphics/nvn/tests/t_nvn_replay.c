@@ -5060,11 +5060,11 @@ static void t_pass_area_guards(void) {
 }
 
 static void put_set_rt_v(stream *s, const tex_t *color, const view_t *cv);
-// 主线程近路（nvk_hot_cheap）：分时计数主线程记单写者数组、别的线程照旧原子加，取数时并起来一个不丢；T_HOT=1 才有意义
+// 主线程近路（nvk_hot_cheap，#2893 起缺省开）：分时计数主线程记单写者数组、别的线程照旧原子加，取数时并起来一个不丢；T_HOT=0 才走原子加旧路
 void rp_hot_test_claim(void); void rp_hot_test_reset(void); int rp_hot_own(void);
 static void *hot_other(void *u) { (void)u; for (int i = 0; i < 1000; i++) rp_perf_add(RP_PERF_N - 1, 3); return NULL; }
 static void t_hot_cheap(void) {
-    const int on = getenv("T_HOT") && atoi(getenv("T_HOT")); rp_hot_test_reset(); rp_hot_test_claim();
+    const int on = getenv("T_HOT") ? atoi(getenv("T_HOT")) != 0 : 1; rp_hot_test_reset(); rp_hot_test_claim();   // 没设 T_HOT = 缺省开
     CHECK(rp_hot_own() == on);   // 开着：这条线程成了主线程
     uint64_t out[RP_PERF_N]; rp_perf_take(out);
     pthread_t th; pthread_create(&th, NULL, hot_other, NULL);
