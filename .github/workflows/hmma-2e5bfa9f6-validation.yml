@@ -1,5 +1,5 @@
-# Temporary CI workflow to validate the exact S2Arm candidate.
-name: HMMA Metal capability and audio diagnostics
+# Verification workflow for the fork only.
+name: HMMA exact revision Apple comparison
 on:
   push:
     branches: [ci/hmma-vector-2e5bfa9f6]
@@ -7,112 +7,53 @@ permissions:
   contents: read
 jobs:
   macos:
-    # 私有仓 macOS 分钟按 10 倍计：私有时只在手动触发时跑，转公开后自动跑
-    if: ${{ github.event.repository.private == false || github.event_name == 'workflow_dispatch' }}
     runs-on: macos-26
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: 2e5bfa9f68e3b2891c85313db66ddc3d60f81578
-          fetch-depth: 0
+          fetch-depth: 3
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73  # v6.1.0
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
           global-json-file: compat/tree/global.json
-      - name: bash 5 与钉版 Python 包
-        run: |
-          brew install bash glslang spirv-cross spirv-tools
-          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
-          VENV="$HOME/.s2arm/venv"
-          python3 -m venv "$VENV"
-          "$VENV/bin/python3" -m pip install -r launchers/macos/requirements-runtime.txt -r pack/fonts/requirements.txt unicorn==2.1.4
-          RUFF_VERSION=$("$VENV/bin/python3" -c 'import json; print(json.load(open("tools/style-tools.json"))["python_packages"]["ruff"])')
-          "$VENV/bin/python3" -m pip install "ruff==$RUFF_VERSION"
-          echo "$VENV/bin" >> "$GITHUB_PATH"
-          echo "S2A_PY=$VENV/bin/python3" >> "$GITHUB_ENV"
-          echo "S2A_PYTHON=$VENV/bin/python3" >> "$GITHUB_ENV"
-      - name: 改写器固定依赖（钉版 Capstone / LZ4 源码；构建本身不下载）
-        run: python3 runtime/rewriter/prepare_deps.py build/rewriter-deps
-      - name: Windows 启动器离线门禁要的 NuGet 包
-        run: python3 tools/nuget_prefetch.py launchers/windows/launcher
-      - name: 钉版时区源码（服务层单测生成 tzdata 用）
-        run: bash services/systemdata/make_tzdata.sh --prepare-sources
-      - name: 共享字体（开源替代 7 个 .bfttf；字体版本与 sha256 在 make_open_fonts.py 里核）
-        run: python3 pack/fonts/make_open_fonts.py "$RUNNER_TEMP/openfonts"
-      - name: 安卓链接核对前置（钉版 NDK / CMake；版本单一来源 android/docker/Dockerfile 的 ARG SDK_PACKAGES）
-        run: |
-          SDK=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
-          [ -n "$SDK" ] || { echo '【红】托管镜像没有 Android SDK（ANDROID_HOME 未设）'; exit 1; }
-          "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "ndk;29.0.14206865" "cmake;3.31.6"
-      - name: 兼容层上游基线
-        run: bash compat/fetch_base.sh
-      - name: 探测 Metal 功能并对照音频测试
-        env:
-          S2A_BASE: 1a5818eb6648cb6a6850b9975fba1d3180a76fc4
-          S2A_CANDIDATE: 2e5bfa9f68e3b2891c85313db66ddc3d60f81578
+      - run: brew install spirv-cross spirv-tools glslang bash
+      - name: Compare exact candidate to parent on macOS
+        shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$S2A_CANDIDATE"
-          . tools/_timeout.sh
-          test "$(command -v timeout)" -ef "$PWD/tools/bin/timeout"
-          export DOTNET="$(command -v dotnet)" DOTNET_TieredCompilation=0
-          probe="$RUNNER_TEMP/metal-capabilities.m"
-          cat > "$probe" <<'OBJC'
-          #import <Foundation/Foundation.h>
-          #import <Metal/Metal.h>
-
-          int main(void) {
-              @autoreleasepool {
-                  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-                  if (!device) {
-                      puts("Metal device unavailable");
-                      return 2;
-                  }
-                  printf("GPU=%s Apple7=%d Metal4=%d\n", device.name.UTF8String,
-                      [device supportsFamily:MTLGPUFamilyApple7],
-                      [device supportsFamily:MTLGPUFamilyMetal4]);
-                  for (NSNumber *value in @[@1, @16, @4096]) {
-                      MTLResidencySetDescriptor *descriptor = [MTLResidencySetDescriptor new];
-                      descriptor.initialCapacity = value.unsignedIntegerValue;
-                      NSError *error = nil;
-                      id<MTLResidencySet> set = [device newResidencySetWithDescriptor:descriptor error:&error];
-                      printf("MTLResidencySet(%lu)=%s %s\n",
-                          (unsigned long)descriptor.initialCapacity, set ? "available" : "unavailable",
-                          error ? error.description.UTF8String : "");
-                  }
-              }
-          }
-          OBJC
-          xcrun clang -fobjc-arc "$probe" -framework Foundation -framework Metal -o "$RUNNER_TEMP/metal-capabilities"
-          "$RUNNER_TEMP/metal-capabilities" | tee -a "$GITHUB_STEP_SUMMARY"
-
-          baseline="$RUNNER_TEMP/hmma-baseline"
-          git clone --quiet --shared --no-checkout "$PWD" "$baseline"
-          git -C "$baseline" checkout --quiet --detach "$S2A_BASE"
-          test "$(git -C "$baseline" rev-parse HEAD)" = "$S2A_BASE"
-          project="$PWD/services/S2A.Services.Tests"
-          reference="$baseline/services/S2A.Services.Tests"
-          for checkout in "$project" "$reference"; do
-            (cd "$checkout" && "$DOTNET" build -c Release -nologo -v q -m:1 -nodeReuse:false)
+          before=846bcebcc00cf7aeb360e13823867576cfea0fce
+          after=2e5bfa9f68e3b2891c85313db66ddc3d60f81578
+          test "$(git rev-parse HEAD)" = "$after"
+          test "$(git rev-parse HEAD^)" = "$before"
+          test "$(uname -m)" = arm64
+          mkdir -p "$RUNNER_TEMP/baseline"
+          git archive "$before" | tar -x -C "$RUNNER_TEMP/baseline"
+          export DOTNET="$(command -v dotnet)" SPIRV_VAL="$(command -v spirv-val)"
+          export DOTNET_TieredCompilation=0
+          clang --version
+          xcodebuild -version
+          sw_vers
+          printf '\n| Revision | Direct compiler | dsh_vk | Apple compute pipeline and GPU |\n|---|---:|---:|---:|\n' | tee -a "$GITHUB_STEP_SUMMARY"
+          gates=0
+          for revision in parent candidate; do
+            checkout="$PWD"
+            if [ "$revision" = parent ]; then checkout="$RUNNER_TEMP/baseline"; fi
+            compiler=0; dsh=0; metal=0
+            echo "::group::$revision direct compiler"
+            (cd "$checkout" && dotnet run -c Release --project graphics/tools/direct/tests/compiler/DirectCompiler.Tests.csproj) || compiler=$?
+            echo "::endgroup::"
+            echo "::group::$revision dsh_vk on Darwin"
+            (cd "$checkout" && bash graphics/tools/direct/tests/t_dsh_vk.sh) || dsh=$?
+            echo "::endgroup::"
+            echo "::group::$revision Apple compute pipeline and GPU"
+            (cd "$checkout" && bash graphics/tools/direct/tests/t_cs_pipelines.sh) || metal=$?
+            echo "::endgroup::"
+            printf '| %s | %s | %s | %s |\n' "$revision" "$compiler" "$dsh" "$metal" | tee -a "$GITHUB_STEP_SUMMARY"
+            if ((compiler || dsh || metal)); then gates=1; fi
           done
-          printf '\n| Round | Revision | Audio stall exit | Timing unit test exit |\n|---|---|---:|---:|\n' >> "$GITHUB_STEP_SUMMARY"
-          failed=0
-          for round in 1 2 3 4; do
-            if ((round % 2)); then revis=(candidate baseline); else revis=(baseline candidate); fi
-            for revision in "${revis[@]}"; do
-              if [ "$revision" = candidate ]; then checkout="$project"; else checkout="$reference"; fi
-              rc=0
-              net=0
-              printf '::group::Round %s %s\n' "$round" "$revision"
-              (cd "$checkout" && timeout 60 "$DOTNET" bin/Release/net10.0/S2A.Services.Tests.dll --apple-audio-stall-virtual) || rc=$?
-              (cd "$checkout" && timeout 60 "$DOTNET" bin/Release/net10.0/S2A.Services.Tests.dll --apple-audio-stall-netgap) || net=$?
-              printf '::endgroup::\n'
-              printf '| %s | %s | %s | %s |\n' "$round" "$revision" "$rc" "$net" | tee -a "$GITHUB_STEP_SUMMARY"
-              if ((rc || net)); then failed=1; fi
-            done
-          done
-          exit "$failed"
+          exit "$gates"
