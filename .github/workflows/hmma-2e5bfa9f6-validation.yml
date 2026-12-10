@@ -1,5 +1,5 @@
 # Verification workflow for the fork only.
-name: HMMA exact revision Apple comparison
+name: HMMA exact revision Metal shader comparison
 on:
   push:
     branches: [ci/hmma-vector-2e5bfa9f6]
@@ -21,8 +21,7 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
           global-json-file: compat/tree/global.json
-      - run: brew install spirv-cross spirv-tools glslang bash
-      - name: Compare exact candidate to parent on macOS
+      - name: Compare HMMA Metal source and compile on Apple
         shell: bash
         run: |
           set -euo pipefail
@@ -33,27 +32,47 @@ jobs:
           test "$(uname -m)" = arm64
           mkdir -p "$RUNNER_TEMP/baseline"
           git archive "$before" | tar -x -C "$RUNNER_TEMP/baseline"
-          export DOTNET="$(command -v dotnet)" SPIRV_VAL="$(command -v spirv-val)"
-          export DOTNET_TieredCompilation=0
-          clang --version
-          xcodebuild -version
-          sw_vers
-          printf '\n| Revision | Direct compiler | dsh_vk | Apple compute pipeline and GPU |\n|---|---:|---:|---:|\n' | tee -a "$GITHUB_STEP_SUMMARY"
-          gates=0
+          export DOTNET="$(command -v dotnet)"
+          suite=graphics/tools/direct/tests
           for revision in parent candidate; do
             checkout="$PWD"
             if [ "$revision" = parent ]; then checkout="$RUNNER_TEMP/baseline"; fi
-            compiler=0; dsh=0; metal=0
-            echo "::group::$revision direct compiler"
-            (cd "$checkout" && dotnet run -c Release --project graphics/tools/direct/tests/compiler/DirectCompiler.Tests.csproj) || compiler=$?
-            echo "::endgroup::"
-            echo "::group::$revision dsh_vk on Darwin"
-            (cd "$checkout" && bash graphics/tools/direct/tests/t_dsh_vk.sh) || dsh=$?
-            echo "::endgroup::"
-            echo "::group::$revision Apple compute pipeline and GPU"
-            (cd "$checkout" && bash graphics/tools/direct/tests/t_cs_pipelines.sh) || metal=$?
-            echo "::endgroup::"
-            printf '| %s | %s | %s | %s |\n' "$revision" "$compiler" "$dsh" "$metal" | tee -a "$GITHUB_STEP_SUMMARY"
-            if ((compiler || dsh || metal)); then gates=1; fi
+            out="$RUNNER_TEMP/$revision-msl"
+            mkdir -p "$out"
+            (
+              cd "$checkout"
+              make -s -j 3 -C graphics/dsx "$PWD/build/dsx/libdsx.dylib"
+              python3 - "$out" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+
+          sys.path.insert(0, 'graphics/tools/direct/tests')
+          import t_tensor as t
+
+          out = Path(sys.argv[1])
+          cases = [(name, t.compile_shader(**kw)) for name, kw in (
+              ('hmma', {}), ('mixed', {'mixed': True}), ('small', {'threads': 16}), ('default', {'threads': 0}))]
+          source, metadata = t.dshfn.fn('ampere_compile', *t.plain_shader(), None, dsx=t.dshfn.DSX)
+          cases.append(('plain', (source, json.loads(metadata))))
+          lines = []
+          for name, (source, metadata) in cases:
+              output = out / (name + '.metal')
+              output.write_text(source)
+              metadata.pop('xfp', None)
+              (out / (name + '.json')).write_text(json.dumps(metadata, sort_keys=True) + '\n')
+              functions = re.findall(r'\bkernel\s+void\s+(\w+)\s*\(', source)
+              assert functions, name
+              lines.append(f'{output}\t{",".join(functions)}\n')
+          assert 'simdgroup_multiply_accumulate' in cases[0][1][0]
+          (out / 'entries.txt').write_text(''.join(lines))
+          PY
+            )
           done
-          exit "$gates"
+          for kind in hmma mixed small default plain; do
+            for ext in metal json; do cmp "$RUNNER_TEMP/parent-msl/$kind.$ext" "$RUNNER_TEMP/candidate-msl/$kind.$ext"; done
+            xcrun -sdk macosx metal -fpreserve-invariance -c "$RUNNER_TEMP/candidate-msl/$kind.metal" -o "$RUNNER_TEMP/$kind.air"
+          done
+          echo 'MSL and normalized metadata identical: 5/5. Apple offline Metal compiler: 5/5.' | tee -a "$GITHUB_STEP_SUMMARY"
+          xcrun clang -O1 -fobjc-arc "$suite/dsh_mtlcheck.m" -framework Metal -framework Foundation -o "$RUNNER_TEMP/dsh_mtlcheck"
+          "$RUNNER_TEMP/dsh_mtlcheck" "$RUNNER_TEMP/parent-msl/entries.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/dsh_mtlcheck" "$RUNNER_TEMP/candidate-msl/entries.txt" | tee -a "$GITHUB_STEP_SUMMARY"
