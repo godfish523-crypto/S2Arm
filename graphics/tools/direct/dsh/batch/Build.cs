@@ -903,13 +903,18 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
     //   玩家机开着别的程序时常常只剩 1 路，且整次出库都按它。到这几段开头，主进程已经在跑、它的内存已算在「已用」里：
     //   按此刻空闲内存重算同一公式（不再扣主进程），上限本单核数 S2A_JOBS，下限 -j。读不到空闲内存（Windows 等）照旧 -j。
     //   实测（16 GB / 8 核、开头空闲 4.8–5.8 GB → -j 1）：编批库单核约 16 分钟、1 万多键的 _se 单核二十多分钟；到这两段时空闲 5.4–5.6 GB，重算是 4 路
+    // 一个 metal 编译进程的内存（MB）：峰值 / 每路 p90，按平台取（环境 S2A_DIRECT_METAL_PEAK_MB / _P90_MB 覆盖）。
+    //   Mac 1065 / 420；Windows 128 / 96（12-10 实测 metal.exe 编批库段 1503 个进程峰值工作集 max 93、p90 84，向上取整，同 pack/orch/oneclick_win.py WIN_METAL_PEAK_MB）。
+    //   原先 Windows 也按 Mac 的数算，32 线程机器空闲 2.5 GB 时只开 1 路
+    //   Linux（Darling 里跑 Apple 的 metal）还没量，先同 Mac
+    internal static readonly int MetalPeakMb = OperatingSystem.IsWindows() ? 128 : 1065, MetalP90Mb = OperatingSystem.IsWindows() ? 96 : 420;   // 平台例外：Windows metal.exe 与 Mac 编译器内存不同
     static int LiveLanes(string phase)
     {
         static int Env(string n, int d) => int.TryParse(Environment.GetEnvironmentVariable(n), out var v) && v > 0 ? v : d;
         if (Metal.FixedLanes) return Metal.PhoneLanes.Lanes;   // 手机：路数由 Metal.PhoneLanes 控制器按余量调（Widen 不另放宽）
         long avail = AvailMb();
         if (avail <= 0) return NJ;
-        int jobs = Env("S2A_JOBS", Environment.ProcessorCount), peak = Env("S2A_DIRECT_METAL_PEAK_MB", 1065), p90 = Env("S2A_DIRECT_METAL_P90_MB", 420);
+        int jobs = Env("S2A_JOBS", Environment.ProcessorCount), peak = Env("S2A_DIRECT_METAL_PEAK_MB", MetalPeakMb), p90 = Env("S2A_DIRECT_METAL_P90_MB", MetalP90Mb);
         // 可以收窄到 -j 以下（D-CMAE，Windows 15 GB 王国之泪：-j 是开工那一刻按空闲内存定的 12 路，出到后段主进程已很大，照开 12 路 metal，
         //   提交内存用尽，连解压一块缓存都申请不到、出库失败）；至少 1 路
         int lanes = (int)Math.Max(1, Math.Min(jobs, 1 + Math.Max(0, avail / 2 - peak) / p90));
@@ -1486,7 +1491,7 @@ static partial class Metal
         void Grow()
         {
             static int Env(string n, int d) => int.TryParse(Environment.GetEnvironmentVariable(n), out var v) && v > 0 ? v : d;
-            int cap = Env("S2A_JOBS", Environment.ProcessorCount), peak = Env("S2A_DIRECT_METAL_PEAK_MB", 1065), p90 = Env("S2A_DIRECT_METAL_P90_MB", 420);
+            int cap = Env("S2A_JOBS", Environment.ProcessorCount), peak = Env("S2A_DIRECT_METAL_PEAK_MB", Build.MetalPeakMb), p90 = Env("S2A_DIRECT_METAL_P90_MB", Build.MetalP90Mb);
             lock (mu)
             {
                 if (timer == null || Cap + extra - held >= cap) return;

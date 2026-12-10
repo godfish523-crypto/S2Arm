@@ -114,9 +114,10 @@ class StageBudgetEnv(unittest.TestCase):
                  patch.object(oneclick_win, 'metal_exe', return_value=root / 'metal' / 'metal.exe'), \
                  patch.object(oneclick_win, 'pso_sources', return_value=None), \
                  patch.object(oneclick_win, 'bash_exe', return_value='/bin/bash'), \
-                 patch.dict(os.environ, {'S2A_MEM_TOTAL_GB': '16'}, clear=True):
-                # #711：按内存封顶（同 tools/cores.sh）。16 GB：抽取 12 × 2 // 3 = 8 路、直连库 1 + (12288 − 2805) // 420 = 23 路，再与核数取小
-                for jobs, bake, j in [(2, 2, 2), (12, 8, 12), (32, 8, 23)]:
+                 patch.dict(os.environ, {'S2A_MEM_TOTAL_GB': '4'}, clear=True):
+                # #711：按内存封顶。4 GB：预算 3 GB / 3072 MB → 抽取 3 × 2 // 3 = 2 路、
+                #   直连库 1 + (3072 − 1740 − 128) // 96 = 1 + 12 = 13 路（Windows metal 峰值 128 / p90 96，oneclick_win.metal_mb），再与核数取小
+                for jobs, bake, j in [(2, 2, 2), (12, 2, 12), (32, 2, 13)]:
                     with self.subTest(jobs=jobs):
                         oneclick_win.direct(run, root / 'input', 'ios', jobs)
                         actual = run.sh.call_args.kwargs['env']
