@@ -2924,7 +2924,9 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
             for (int i = 0; i < 16; i++) if (streams >> i & 1) { vb_buf[i] = g_sm.vb[i]; vb_off[i] = g_sm.vo[i]; }
         } else if (nv) {
             nvn_gpu_buf vbuf[16];
-            const int batch_ib = ib_reg && ib_bytes && !ib_pre_ok && nv < 16;
+            // 比对档核「顶点流相同」时不并索引缓冲：判定只管顶点流，索引缓冲在这个窗口里真同步会被记成顶点流判定漏（#2893 rp_draw_same 比对档红 7）；
+            // 真短路档这时根本不进这里、索引照常单独解析，比对档要和它走同一条路
+            const int batch_ib = ib_reg && ib_bytes && !ib_pre_ok && nv < 16 && !(sv == 1 && g_sm_mode == 2);
             struct sm_env ib_open = {0};
             if (batch_ib) { vaddr[nv] = di->ibuf; vlen[nv] = ib_bytes; ib_open = sm_env_now(c); }
             same_open(SM_VB);
