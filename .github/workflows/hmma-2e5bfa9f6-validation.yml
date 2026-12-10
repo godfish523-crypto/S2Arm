@@ -1,5 +1,5 @@
 # Temporary CI workflow to validate the exact S2Arm candidate.
-name: HMMA macOS 26 ARM64 targeted retest
+name: HMMA Metal capability and audio diagnostics
 on:
   push:
     branches: [ci/hmma-vector-2e5bfa9f6]
@@ -10,7 +10,7 @@ jobs:
     # 私有仓 macOS 分钟按 10 倍计：私有时只在手动触发时跑，转公开后自动跑
     if: ${{ github.event.repository.private == false || github.event_name == 'workflow_dispatch' }}
     runs-on: macos-26
-    timeout-minutes: 55
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -50,49 +50,69 @@ jobs:
           "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "ndk;29.0.14206865" "cmake;3.31.6"
       - name: 兼容层上游基线
         run: bash compat/fetch_base.sh
-      - name: 依次核对候选与基线的五项失败
-        id: selfcheck
+      - name: 探测 Metal 功能并对照音频测试
         env:
-          S2A_SHARED_FONT_DIR: ${{ runner.temp }}/openfonts
           S2A_BASE: 1a5818eb6648cb6a6850b9975fba1d3180a76fc4
           S2A_CANDIDATE: 2e5bfa9f68e3b2891c85313db66ddc3d60f81578
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$S2A_CANDIDATE"
-          export DOTNET="$(command -v dotnet)"
-          export S2A_REWRITER_DEPS="$PWD/build/rewriter-deps"
-          export GATE2_PAR=1 NATIVE_GATE_J=1
-          "$S2A_PY" -c 'import capstone, lz4, numpy, PIL, unicorn'
-          sw_vers
-          xcodebuild -version
+          . tools/_timeout.sh
+          test "$(command -v timeout)" -ef "$PWD/tools/bin/timeout"
+          export DOTNET="$(command -v dotnet)" DOTNET_TieredCompilation=0
+          probe="$RUNNER_TEMP/metal-capabilities.m"
+          cat > "$probe" <<'OBJC'
+          #import <Foundation/Foundation.h>
+          #import <Metal/Metal.h>
+
+          int main(void) {
+              @autoreleasepool {
+                  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+                  if (!device) {
+                      puts("Metal device unavailable");
+                      return 2;
+                  }
+                  printf("GPU=%s Apple7=%d Metal4=%d\n", device.name.UTF8String,
+                      [device supportsFamily:MTLGPUFamilyApple7],
+                      [device supportsFamily:MTLGPUFamilyMetal4]);
+                  for (NSNumber *value in @[@1, @16, @4096]) {
+                      MTLResidencySetDescriptor *descriptor = [MTLResidencySetDescriptor new];
+                      descriptor.initialCapacity = value.unsignedIntegerValue;
+                      NSError *error = nil;
+                      id<MTLResidencySet> set = [device newResidencySetWithDescriptor:descriptor error:&error];
+                      printf("MTLResidencySet(%lu)=%s %s\n",
+                          (unsigned long)descriptor.initialCapacity, set ? "available" : "unavailable",
+                          error ? error.description.UTF8String : "");
+                  }
+              }
+          }
+          OBJC
+          xcrun clang -fobjc-arc "$probe" -framework Foundation -framework Metal -o "$RUNNER_TEMP/metal-capabilities"
+          "$RUNNER_TEMP/metal-capabilities" | tee -a "$GITHUB_STEP_SUMMARY"
+
           baseline="$RUNNER_TEMP/hmma-baseline"
           git clone --quiet --shared --no-checkout "$PWD" "$baseline"
           git -C "$baseline" checkout --quiet --detach "$S2A_BASE"
           test "$(git -C "$baseline" rev-parse HEAD)" = "$S2A_BASE"
-          run() {
-            local label=$1 script=$2 rc=0
-            shift 2
-            printf '::group::%s %s\n' "$label" "$script"
-            bash "$script" "$@" || rc=$?
-            printf '::endgroup::\n'
-            printf '| %s | %s | %s |\n' "$label" "$script" "$rc" >> "$GITHUB_STEP_SUMMARY"
-            printf 'Result: %s %s rc=%s\n' "$label" "$script" "$rc"
-            if [ "$rc" -ne 0 ]; then failed=1; fi
-          }
-          printf '| Revision | Check | Exit code |\n|---|---|---:|\n' >> "$GITHUB_STEP_SUMMARY"
+          project="$PWD/services/S2A.Services.Tests"
+          reference="$baseline/services/S2A.Services.Tests"
+          for checkout in "$project" "$reference"; do
+            (cd "$checkout" && "$DOTNET" build -c Release -nologo -v q -m:1 -nodeReuse:false)
+          done
+          printf '\n| Round | Revision | Audio stall exit | Timing unit test exit |\n|---|---|---:|---:|\n' >> "$GITHUB_STEP_SUMMARY"
           failed=0
-          for label in candidate baseline; do
-            if [ "$label" = baseline ]; then
-              cd "$baseline"
-              bash services/systemdata/make_tzdata.sh --prepare-sources
-            fi
-            . tools/_timeout.sh
-            test "$(command -v timeout)" -ef "$PWD/tools/bin/timeout"
-            timeout 5 true
-            run "$label" tests/userenv_test.sh
-            run "$label" ohos/gate.sh
-            run "$label" tests/tensor_native_test.sh
-            run "$label" services/gate.sh
-            GATE_ONLY="nvn_ounce_prefetch nvn_linear_limit" run "$label" runtime/gate.sh
+          for round in 1 2 3 4; do
+            if ((round % 2)); then revis=(candidate baseline); else revis=(baseline candidate); fi
+            for revision in "${revis[@]}"; do
+              if [ "$revision" = candidate ]; then checkout="$project"; else checkout="$reference"; fi
+              rc=0
+              net=0
+              printf '::group::Round %s %s\n' "$round" "$revision"
+              (cd "$checkout" && timeout 60 "$DOTNET" bin/Release/net10.0/S2A.Services.Tests.dll --apple-audio-stall-virtual) || rc=$?
+              (cd "$checkout" && timeout 60 "$DOTNET" bin/Release/net10.0/S2A.Services.Tests.dll --apple-audio-stall-netgap) || net=$?
+              printf '::endgroup::\n'
+              printf '| %s | %s | %s | %s |\n' "$round" "$revision" "$rc" "$net" | tee -a "$GITHUB_STEP_SUMMARY"
+              if ((rc || net)); then failed=1; fi
+            done
           done
           exit "$failed"
