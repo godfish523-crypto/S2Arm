@@ -723,9 +723,7 @@ static void dq_poll(void) {
 static void vk_dq_init(VkDevice dev) {
 #define DQ_GET(f) r_##f = (PFN_##f)vkGetDeviceProcAddr(dev, #f);
     DQ_CMDS(DQ_GET)
-    // The instance requests Vulkan 1.1: core name first where the driver has it, the KHR / EXT alias otherwise.
-    r_vkCmdDrawIndirectCount = (PFN_vkCmdDrawIndirectCount)nvn_vk_dev_fn(dev, "vkCmdDrawIndirectCount");
-    r_vkCmdDrawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)nvn_vk_dev_fn(dev, "vkCmdDrawIndexedIndirectCount");
+    // IndirectCount 的真入口由后端在 vk_dq_init 之后按设备层选好的覆盖（backend_vulkan.c；s2a_vk_pick_entry：申请 1.1 → 已启用的 KHR 名）
     dq_tune();   // 每次开会话都读
     atomic_store_explicit(&g_dq_stat, diag_on(NVN_DIAG_GPUTIME), memory_order_relaxed);
     if (g_dq_ring) return;   // 会话重开：队列和线程沿用
