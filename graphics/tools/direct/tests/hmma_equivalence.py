@@ -11,6 +11,9 @@ import struct
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hmma_cpu_model   # noqa: E402  独立 CPU 参照（PTX 片段布局 + 逐项 FP32 FMA + RNE 打包）
+
 ROOT = Path(__file__).resolve().parents[4]
 XC, VAL, work = sys.argv[1:]
 work = Path(work)
@@ -155,6 +158,12 @@ for case, label in enumerate(('subnormal', 'cancellation', 'temporary FP16 overf
     mismatch = sum(a != b for a,b in zip(baseline, optimized))
     if mismatch:
         raise SystemExit(f'HMMA {label}: {mismatch}/64 packed values differ')
+    want = hmma_cpu_model.expected(case)   # 原发射器与有序循环都要和独立 CPU 参照逐位一致（NaN 只要求同为 NaN）
+    for tag, got in (('original', baseline), ('ordered', optimized)):
+        bad = [i for i, (g, w) in enumerate(zip(got, want)) if not hmma_cpu_model.same(g, w)]
+        if bad:
+            i = bad[0]
+            raise SystemExit(f'HMMA {label} {tag}: {len(bad)}/64 packed values differ from the CPU reference (first word {i}: {got[i]:#010x} vs {want[i]:#010x})')
     if case == 0:
         assert baseline[0] == 0x00080008, 'subnormal fixture must produce nonzero FP16 subnormals'
     if case == 1:
@@ -165,11 +174,13 @@ for case, label in enumerate(('subnormal', 'cancellation', 'temporary FP16 overf
         assert baseline[0] == 0xfc007c00, 'both signs of infinity must appear'
     if case == 4:
         assert baseline[0] & 0x7fff > 0x7c00, 'NaN fixture must produce a NaN'
-    print(f'HMMA {label}: 64/64 packed outputs match')
+    print(f'HMMA {label}: 64/64 packed outputs match (original = ordered = CPU reference)')
 
-mismatch = sum(a != b for a,b in zip(dispatch(modules[0],1), dispatch(modules[2],1)))
+swapped = dispatch(modules[2], 1)
+mismatch = sum(a != b for a,b in zip(dispatch(modules[0],1), swapped))
+cpu_miss = sum(not hmma_cpu_model.same(g, w) for g, w in zip(swapped, hmma_cpu_model.expected(1)))
 print('【负对照开始】')
-print(f'HMMA swapped low/high FMA pair: {mismatch}/64 packed outputs differ')
+print(f'HMMA swapped low/high FMA pair: {mismatch}/64 packed outputs differ, {cpu_miss}/64 differ from the CPU reference')
 print('【负对照结束】')
-if not mismatch:
+if not mismatch or not cpu_miss:
     raise SystemExit('HMMA failed: swapping the two products must change cancellation results')
