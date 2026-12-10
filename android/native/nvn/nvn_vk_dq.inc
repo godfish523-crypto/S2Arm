@@ -63,9 +63,9 @@ enum { DQ_DEAD_MAX = 16 };
 static VkCommandBuffer g_dq_dead[DQ_DEAD_MAX];
 static unsigned g_dq_ndead;
 static uint64_t g_dq_dead_skip;   // 因此没做的调用数（诊断计数，relaxed 原子访问）
-static int dq_cb_dead(VkCommandBuffer cb) { for (unsigned i = 0; i < g_dq_ndead; i++) if (g_dq_dead[i] == cb) return 1; return 0; }
-static void dq_cb_revive(VkCommandBuffer cb) { for (unsigned i = 0; i < g_dq_ndead; i++) if (g_dq_dead[i] == cb) { g_dq_dead[i] = g_dq_dead[--g_dq_ndead]; return; } }
-static void dq_cb_kill(VkCommandBuffer cb) {
+static inline int dq_cb_dead(VkCommandBuffer cb) { for (unsigned i = 0; i < g_dq_ndead; i++) if (g_dq_dead[i] == cb) return 1; return 0; }
+static inline void dq_cb_revive(VkCommandBuffer cb) { for (unsigned i = 0; i < g_dq_ndead; i++) if (g_dq_dead[i] == cb) { g_dq_dead[i] = g_dq_dead[--g_dq_ndead]; return; } }
+static inline void dq_cb_kill(VkCommandBuffer cb) {
     if (dq_cb_dead(cb)) return;
     if (g_dq_ndead == DQ_DEAD_MAX) { memmove(g_dq_dead, g_dq_dead + 1, (DQ_DEAD_MAX - 1) * sizeof *g_dq_dead); g_dq_ndead--; }   // 满了丢最早的一个
     g_dq_dead[g_dq_ndead++] = cb;
