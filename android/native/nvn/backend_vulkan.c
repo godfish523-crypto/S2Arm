@@ -102,6 +102,17 @@ static uint32_t pd_get(VkCommandBuffer cb) { const int i = pd_slot(cb); return i
 //   D24 回读、解排、冷路径守卫）不经回放核心，照记、由 pd 兜底。nvn_gpu_dispatch 调 vkCmdDispatch* 期间置位，包装（dq_pd_kind）见到就不记。
 static _Thread_local int g_pd_replay_dispatch;
 static void pd_clear(VkCommandBuffer cb) { const int i = pd_slot(cb); if (i >= 0) atomic_store_explicit(&g_pd[i].pending, 0u, memory_order_release); }
+
+// 设备函数的扩展名回落：core 名 → KHR → EXT。提升成 core 的入口在老驱动上常常只有扩展名
+// （nx2android #779：Adreno 730 / Vulkan 1.1 的 vkResetQueryPool 只有 EXT 名，回落到实例蹦床会跳到 NULL，
+// 初始化 sig=11）；设备级三档都拿不到就返回 NULL，由调用方按“没这个能力”处理，不再去够实例蹦床。
+static PFN_vkVoidFunction nvn_vk_dev_fn(VkDevice dev, const char *name) {
+    PFN_vkVoidFunction f = vkGetDeviceProcAddr(dev, name);
+    char b[160];
+    if (!f) { snprintf(b, sizeof b, "%sKHR", name); f = vkGetDeviceProcAddr(dev, b); }
+    if (!f) { snprintf(b, sizeof b, "%sEXT", name); f = vkGetDeviceProcAddr(dev, b); }
+    return f;
+}
 #include "nvn_vk_dq.inc"   // 两级回放：从这里往下 vkCmd* 等名字走它的包装（调试开关 nvk_dq，缺省开）
 // 宿主后端夹具可能不链回放布局；缺来源时能力关闭并明确报原因。
 // 弱链接[androiddraw]：nvn_deswizzle_geom
@@ -2489,8 +2500,8 @@ static void report_timestamp_open(void) {
         mono |= domains[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
     }
     if (!device || !mono) return;
-    g.report_calibrate = (PFN_vkGetCalibratedTimestampsKHR)vkGetDeviceProcAddr(d->device,
-        khr ? "vkGetCalibratedTimestampsKHR" : "vkGetCalibratedTimestampsEXT");
+    g.report_calibrate = (PFN_vkGetCalibratedTimestampsKHR)nvn_vk_dev_fn(d->device,
+        khr ? "vkGetCalibratedTimestampsKHR" : "vkGetCalibratedTimestamps");
     uint64_t t[2], deviation;
     if (!report_calibration(t, &deviation)) { g.report_calibrate = NULL; return; }
     g.report_bits = bits;
@@ -3797,10 +3808,10 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     g_sh_shared = g_sh_made = 0;
     g.dev = dev;
     if (s2a_vk_effective_api(dev->properties.apiVersion) >= VK_API_VERSION_1_1)
-        g.image_requirements2 = (PFN_vkGetImageMemoryRequirements2)vkGetDeviceProcAddr(dev->device, "vkGetImageMemoryRequirements2");
+        g.image_requirements2 = (PFN_vkGetImageMemoryRequirements2)nvn_vk_dev_fn(dev->device, "vkGetImageMemoryRequirements2");
     if (s2a_vk_effective_api(dev->properties.apiVersion) >= VK_API_VERSION_1_1 &&
         nvn_plat_flag("nvk_bufsub", 1))
-        g.bufsub_requirements2 = (PFN_vkGetBufferMemoryRequirements2)vkGetDeviceProcAddr(dev->device, "vkGetBufferMemoryRequirements2");
+        g.bufsub_requirements2 = (PFN_vkGetBufferMemoryRequirements2)nvn_vk_dev_fn(dev->device, "vkGetBufferMemoryRequirements2");
     g.dedicated_rt_alloc = g.image_requirements2 && nvn_plat_flag("nvk_dedicated_rt_alloc", 1) == 1;
     // 管线模板和实际通道的依赖必须兼容。属性变更从下一次打开后端起生效。
     g.rp_dep_narrow = nvn_plat_flag("nvk_rp_dep_narrow", 1) != 0;

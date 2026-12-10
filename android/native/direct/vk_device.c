@@ -25,6 +25,17 @@
 #define S2A_DLOG(...) fprintf(stderr, __VA_ARGS__)
 #endif
 
+// 设备函数的扩展名回落：core 名 → KHR → EXT。提升成 core 的入口在老驱动上常常只有扩展名
+// （nx2android #779：Adreno 730 / Vulkan 1.1 的 vkResetQueryPool 只有 EXT 名，回落到实例蹦床会跳到 NULL，
+// 初始化 sig=11）；设备级三档都拿不到就返回 NULL，由调用方按“没这个能力”处理。
+static PFN_vkVoidFunction vk_dev_fn(VkDevice dev, const char *name) {
+    PFN_vkVoidFunction f = vkGetDeviceProcAddr(dev, name);
+    char b[160];
+    if (!f) { snprintf(b, sizeof b, "%sKHR", name); f = vkGetDeviceProcAddr(dev, b); }
+    if (!f) { snprintf(b, sizeof b, "%sEXT", name); f = vkGetDeviceProcAddr(dev, b); }
+    return f;
+}
+
 // 诊断开关读取：Android 走 debug.s2a.* 属性，宿主探针走环境变量（同一个名字）。
 static int prop_int(const char *name, int def) {
 #if defined(__ANDROID__)
@@ -586,6 +597,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     if (out->has_external_memory_host) {
         PFN_vkGetPhysicalDeviceProperties2 get2 = (PFN_vkGetPhysicalDeviceProperties2)
             vkGetInstanceProcAddr(out->instance, "vkGetPhysicalDeviceProperties2");
+        if (!get2) get2 = (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(out->instance, "vkGetPhysicalDeviceProperties2KHR");
         if (get2) {
             VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {0};
             hp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
@@ -834,7 +846,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         if (!out->get_device_fault_info) S2A_DLOG("【红】VK_EXT_device_fault 已启用但缺少 vkGetDeviceFaultInfoEXT 入口\n");
     }
     if (hqr_enable) {
-        out->reset_query_pool = (PFN_vkResetQueryPoolEXT)vkGetDeviceProcAddr(out->device, "vkResetQueryPoolEXT");
+        out->reset_query_pool = (PFN_vkResetQueryPoolEXT)vk_dev_fn(out->device, "vkResetQueryPool");
         out->host_query_reset_enabled = out->reset_query_pool != NULL;
     }
     S2A_DLOG("[s2a] vk host query reset: ext=%d feature=%d want=%d entry=%d enabled=%d\n",
@@ -871,8 +883,8 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
              out->properties.limits.maxPerStageDescriptorSampledImages, out->properties.limits.maxPerStageDescriptorSamplers,
              out->properties.limits.maxDescriptorSetSampledImages, out->properties.limits.maxDescriptorSetSamplers);
     if (indirect_count_ext) {
-        out->draw_indirect_count = (PFN_vkCmdDrawIndirectCountKHR)vkGetDeviceProcAddr(out->device, "vkCmdDrawIndirectCountKHR");
-        out->draw_indexed_indirect_count = (PFN_vkCmdDrawIndexedIndirectCountKHR)vkGetDeviceProcAddr(out->device, "vkCmdDrawIndexedIndirectCountKHR");
+        out->draw_indirect_count = (PFN_vkCmdDrawIndirectCountKHR)vk_dev_fn(out->device, "vkCmdDrawIndirectCount");
+        out->draw_indexed_indirect_count = (PFN_vkCmdDrawIndexedIndirectCountKHR)vk_dev_fn(out->device, "vkCmdDrawIndexedIndirectCount");
         out->draw_indirect_count_enabled = out->draw_indirect_count && out->draw_indexed_indirect_count;
     }
     vkGetDeviceQueue(out->device, out->queue_family, 0, &out->queue);

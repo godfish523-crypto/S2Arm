@@ -723,9 +723,9 @@ static void dq_poll(void) {
 static void vk_dq_init(VkDevice dev) {
 #define DQ_GET(f) r_##f = (PFN_##f)vkGetDeviceProcAddr(dev, #f);
     DQ_CMDS(DQ_GET)
-    // The instance requests Vulkan 1.1: use the explicitly enabled KHR aliases.
-    r_vkCmdDrawIndirectCount = (PFN_vkCmdDrawIndirectCount)vkGetDeviceProcAddr(dev, "vkCmdDrawIndirectCountKHR");
-    r_vkCmdDrawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)vkGetDeviceProcAddr(dev, "vkCmdDrawIndexedIndirectCountKHR");
+    // The instance requests Vulkan 1.1: core name first where the driver has it, the KHR / EXT alias otherwise.
+    r_vkCmdDrawIndirectCount = (PFN_vkCmdDrawIndirectCount)nvn_vk_dev_fn(dev, "vkCmdDrawIndirectCount");
+    r_vkCmdDrawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)nvn_vk_dev_fn(dev, "vkCmdDrawIndexedIndirectCount");
     dq_tune();   // 每次开会话都读
     atomic_store_explicit(&g_dq_stat, diag_on(NVN_DIAG_GPUTIME), memory_order_relaxed);
     if (g_dq_ring) return;   // 会话重开：队列和线程沿用
