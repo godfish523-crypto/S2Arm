@@ -906,8 +906,8 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
     // 一个 metal 编译进程的内存（MB）：峰值 / 每路 p90，按平台取（环境 S2A_DIRECT_METAL_PEAK_MB / _P90_MB 覆盖）。
     //   Mac 1065 / 420；Windows 128 / 96（12-10 实测 metal.exe 编批库段 1503 个进程峰值工作集 max 93、p90 84，向上取整，同 pack/orch/oneclick_win.py WIN_METAL_PEAK_MB）。
     //   原先 Windows 也按 Mac 的数算，32 线程机器空闲 2.5 GB 时只开 1 路
-    //   Linux（Darling 里跑 Apple 的 metal）还没量，先同 Mac
-    internal static readonly int MetalPeakMb = OperatingSystem.IsWindows() ? 128 : 1065, MetalP90Mb = OperatingSystem.IsWindows() ? 96 : 420;   // 平台例外：Windows metal.exe 与 Mac 编译器内存不同
+    //   Linux 256 / 160（12-10 实测 Darling 里 Apple metal 编批库段 1503 个进程 VmHWM max 196、p90 120，同 oneclick_win.py LINUX_METAL_PEAK_MB）
+    internal static readonly int MetalPeakMb = OperatingSystem.IsWindows() ? 128 : OperatingSystem.IsLinux() ? 256 : 1065, MetalP90Mb = OperatingSystem.IsWindows() ? 96 : OperatingSystem.IsLinux() ? 160 : 420;   // 平台例外：Windows metal.exe、Linux（Darling）与 Mac 编译器内存不同
     static int LiveLanes(string phase)
     {
         static int Env(string n, int d) => int.TryParse(Environment.GetEnvironmentVariable(n), out var v) && v > 0 ? v : d;

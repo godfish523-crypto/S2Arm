@@ -28,7 +28,10 @@ def chk(name, want, got):
     ok = want == got; bad += not ok
     print(f'{"通" if ok else "不通"} {name}：期望 {want!r} → 真结果 {got!r}')
 
-chk('metal 内存常数：非 Windows（Mac / Linux 还没量）沿用 1065 / 420', (1065, 420), ow.metal_mb())
+chk('metal 内存常数：Mac（非 Windows、非 Linux）1065 / 420', (1065, 420), ow.metal_mb())
+ow.LINUX = True
+chk('metal 内存常数：Linux 256 / 160', (256, 160), ow.metal_mb())
+ow.LINUX = False
 ow.metal_mb = lambda: (128, 96)   # 下面路数各例按 Windows 实测值算（单测不在 Windows 上跑，WIN 是假）
 for k in ('S2A_CPU_BAKE', 'S2A_DIRECT_J', 'S2A_MEM_TOTAL_GB', 'S2A_MEM_AVAIL_MB', 'S2A_DIRECT_CACHE', 'S2A_DIRECT_CACHE_ROOT', 'S2A_PSO_SOURCES', 'S2A_PSO_KNOW'):
     os.environ.pop(k, None)

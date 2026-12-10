@@ -647,11 +647,15 @@ def mem_avail_mb():
 #   （bin\metal.exe 外壳 + metal\<版本>\bin\metal.exe 编译器同名都计入）：峰值工作集 max 93、p99 84；活过 1 秒以上的 71 个 p90 84。
 #   向上取整留余量。原先沿用 Mac 的 1065 / 420，Windows 上把路数压到 1–3 路（32 线程机器空闲 2.5 GB 时只开 1 路）
 WIN_METAL_PEAK_MB, WIN_METAL_P90_MB = 128, 96
+# Linux（Darling 里跑 Apple 的 metal）：12-10 实测编批库段 1503 个进程 /proc VmHWM max 196、p99 136、p90 120（活过 1.5 秒的 p90 130），向上取整
+LINUX_METAL_PEAK_MB, LINUX_METAL_P90_MB = 256, 160
 
 
 def metal_mb():
-    """(单个 metal 编译进程峰值 MB, 每路 p90 MB)：Windows 用上面实测值；Linux（Darling 里跑 Apple 的 metal）没量过，先沿用 Mac 的 1065 / 420"""
-    return (WIN_METAL_PEAK_MB, WIN_METAL_P90_MB) if WIN else (1065, 420)
+    """(单个 metal 编译进程峰值 MB, 每路 p90 MB)：Windows、Linux 用上面实测值；Mac 1065 / 420"""
+    if WIN: return WIN_METAL_PEAK_MB, WIN_METAL_P90_MB
+    if LINUX: return LINUX_METAL_PEAK_MB, LINUX_METAL_P90_MB
+    return 1065, 420
 
 
 def parallel(jobs, gb, avail_mb=None):
