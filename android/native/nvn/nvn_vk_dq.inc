@@ -56,6 +56,20 @@ static _Atomic int g_dq_on;   // 开关：dq_poll 在提交处改，各生产者
 static int g_dq_fatal;   // 录制线程执行 begin/end/reset 失败时的首个 VkResult；__atomic_* 读写（plain int，适配 Clang）
 static unsigned g_dq_fatal_op;
 static pthread_mutex_t g_dq_failure_mu = PTHREAD_MUTEX_INITIALIZER;   // 报错和清除时把 VkResult 与 op 作为一对读写
+// 录制线程上 begin 失败的命令缓冲：之后排到它上面的调用（含 end）一律不做，直到它再被 begin 成功——同直连路径上调用方见 begin 失败就不再往里录。
+//   不跳的话录制线程会往没 begin 的缓冲上录屏障 / end（校验层 VUID-…-commandBuffer-recording）。
+//   只在录制线程（dq_run）里改；调用方线程只在 vk_dq_drain 之后读写（此时队列已空、录制线程不碰它）
+enum { DQ_DEAD_MAX = 16 };
+static VkCommandBuffer g_dq_dead[DQ_DEAD_MAX];
+static unsigned g_dq_ndead;
+static uint64_t g_dq_dead_skip;   // 因此没做的调用数（诊断计数，relaxed 原子访问）
+static int dq_cb_dead(VkCommandBuffer cb) { for (unsigned i = 0; i < g_dq_ndead; i++) if (g_dq_dead[i] == cb) return 1; return 0; }
+static void dq_cb_revive(VkCommandBuffer cb) { for (unsigned i = 0; i < g_dq_ndead; i++) if (g_dq_dead[i] == cb) { g_dq_dead[i] = g_dq_dead[--g_dq_ndead]; return; } }
+static void dq_cb_kill(VkCommandBuffer cb) {
+    if (dq_cb_dead(cb)) return;
+    if (g_dq_ndead == DQ_DEAD_MAX) { memmove(g_dq_dead, g_dq_dead + 1, (DQ_DEAD_MAX - 1) * sizeof *g_dq_dead); g_dq_ndead--; }   // 满了丢最早的一个
+    g_dq_dead[g_dq_ndead++] = cb;
+}
 #define DQ_ON() atomic_load_explicit(&g_dq_on, memory_order_relaxed)
 static uint64_t g_dq_recs, g_dq_drains, g_dq_direct;   // records queued, drains, calls made directly (unknown arguments); 诊断计数，各线程可能同时读写：一律 relaxed 原子访问
 static _Atomic uint32_t g_dq_cur_op;                   // 录制线程正在做 / 刚开始做的那条的 op（清空等超时的自报红里指出卡在哪一类调用）
@@ -290,6 +304,7 @@ static struct dq_failure dq_take_failure(void) {
 
 static void dq_run(const dq_rec_hdr *h) {
     const uint8_t *p = (const uint8_t *)(h + 1); VkCommandBuffer cb = h->cb;
+    if (g_dq_ndead && cb && h->op != OP_DQ_BEGIN_CMD && dq_cb_dead(cb)) { __atomic_fetch_add(&g_dq_dead_skip, 1, __ATOMIC_RELAXED); return; }
     switch (h->op) {
     case OP_vkCmdPipelineBarrier: { const a_barrier *a = (const void *)p; const uint8_t *q = p + sizeof *a;
         const VkMemoryBarrier *m = (const void *)q; q += a->nm * sizeof *m; const VkBufferMemoryBarrier *b = (const void *)q; q += a->nb * sizeof *b; const VkImageMemoryBarrier *im = (const void *)q;
@@ -327,7 +342,7 @@ static void dq_run(const dq_rec_hdr *h) {
         r_vkUpdateDescriptorSets(a->dev, a->nwrite, w, 0, NULL);
         break; }
     case OP_DQ_BEGIN_CMD: { const a_dq_begin *a = (const void *)p; VkCommandBufferBeginInfo bi; memset(&bi, 0, sizeof bi); bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO; bi.flags = a->flags;
-        VkResult rr = vkBeginCommandBuffer(a->cb, &bi); if (rr != VK_SUCCESS) dq_note_failure(h->op, rr); break; }
+        VkResult rr = vkBeginCommandBuffer(a->cb, &bi); if (rr != VK_SUCCESS) { dq_note_failure(h->op, rr); dq_cb_kill(a->cb); } else dq_cb_revive(a->cb); break; }
     case OP_DQ_END_CMD: { VkCommandBuffer cb_end; memcpy(&cb_end, p, sizeof cb_end); VkResult rr = vkEndCommandBuffer(cb_end); if (rr != VK_SUCCESS) dq_note_failure(h->op, rr); break; }
     case OP_DQ_RESET_POOL: { const a_dq_pool *a = (const void *)p; VkResult rr = vkResetCommandPool(a->dev, a->pool, a->flags); if (rr != VK_SUCCESS) dq_note_failure(h->op, rr); break; }
     case OP_vkCmdBindDescriptorSets: { const a_sets *a = (const void *)p; const VkDescriptorSet *s = (const void *)(p + sizeof *a);
@@ -520,7 +535,9 @@ static DQ_U int fb_img_written_since_locked(VkImage i, uint64_t since) {
 }
 
 // ---- the wrappers (the producer) ----
-#define DQ_DIRECT(f, ...) do { vk_dq_drain(); __atomic_fetch_add(&g_dq_direct, 1, __ATOMIC_RELAXED); r_##f(__VA_ARGS__); } while (0)
+// 直连兜底同样不往 begin 失败的缓冲上录（drain 之后录制线程空闲，这里读 g_dq_dead 安全）；第一个参数是 VkDevice 时不会在表里
+#define DQ_DIRECT(f, h, ...) do { vk_dq_drain(); if (g_dq_ndead && dq_cb_dead((VkCommandBuffer)(void *)(h))) { __atomic_fetch_add(&g_dq_dead_skip, 1, __ATOMIC_RELAXED); break; } \
+    __atomic_fetch_add(&g_dq_direct, 1, __ATOMIC_RELAXED); r_##f(h, ##__VA_ARGS__); } while (0)
 // 写的命令记进「此前还没对顶点阶段可见的写」（backend_vulkan.c pd_note_cb，通道外部依赖只挡片元后用）：按命令种类分，包装开关开不开都记
 static DQ_U uint32_t dq_pd_kind(int op) {
     switch (op) {
@@ -694,9 +711,9 @@ static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdEndQuery(VkCommandBuffer cb, VkQue
 // 占着命令池或队列的调用：先等队列里的调用全做完
 static void dq_poll(void);
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkBeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi) {
-    if (!DQ_ON() || !g_dq_ring || (bi && (bi->pNext || bi->pInheritanceInfo))) { vk_dq_drain(); return vkBeginCommandBuffer(cb, bi); }
+    if (!DQ_ON() || !g_dq_ring || (bi && (bi->pNext || bi->pInheritanceInfo))) { vk_dq_drain(); dq_cb_revive(cb); return vkBeginCommandBuffer(cb, bi); }
     { DQ_BEGIN(OP_DQ_BEGIN_CMD, a_dq_begin, 0); *a = (a_dq_begin){cb, bi ? bi->flags : 0}; (void)at_; dq_rec_end(base_); return VK_SUCCESS; }
-direct: vk_dq_drain(); return vkBeginCommandBuffer(cb, bi);
+direct: vk_dq_drain(); dq_cb_revive(cb); return vkBeginCommandBuffer(cb, bi);
 }
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkEndCommandBuffer(VkCommandBuffer cb) {
     if (!DQ_ON() || !g_dq_ring) { vk_dq_drain(); stage_mark mark = stage_enter(WD_END_RECORD); VkResult result = vkEndCommandBuffer(cb); stage_leave(mark); return result; }
@@ -736,7 +753,7 @@ static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkQueueWaitIdle(VkQueue q) { vk_dq_
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkDeviceWaitIdle(VkDevice d) { vk_dq_drain(); return vkDeviceWaitIdle(d); }
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkDestroyCommandPool(VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) { vk_dq_drain(); vkDestroyCommandPool(d, p, a); }
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkFreeCommandBuffers(VkDevice d, VkCommandPool p, uint32_t n, const VkCommandBuffer *cb) { vk_dq_drain(); vkFreeCommandBuffers(d, p, n, cb); }
-static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkResetCommandBuffer(VkCommandBuffer cb, VkCommandBufferResetFlags f) { vk_dq_drain(); return vkResetCommandBuffer(cb, f); }
+static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkResetCommandBuffer(VkCommandBuffer cb, VkCommandBufferResetFlags f) { vk_dq_drain(); dq_cb_revive(cb); return vkResetCommandBuffer(cb, f); }
 
 // 录制线程等活的调试开关（见 g_dq_spin 处）：开会话时读一次，之后跟着 dq_poll 每 64 次提交再读（用例也靠这个在运行中切）
 static void dq_tune(void) {
@@ -792,6 +809,7 @@ static void vk_dq_shutdown(void) {
     // 录制线程跨会话沿用。先等本会话最后的记录做完，再清除尚未被提交取走的错误。
     vk_dq_drain();
     (void)dq_take_failure();
+    g_dq_ndead = 0;
 }
 
 // 销毁：队列里可能还有引用这个对象的调用没做（录了命令、没提交就放弃的那一段——同步模型下录完再销毁无害，这里得先把队列做完）。
