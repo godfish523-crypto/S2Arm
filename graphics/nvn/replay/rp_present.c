@@ -436,8 +436,7 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
             if (now - t_status >= 5000000000ull) {
                 if (nvn_vk_diag_report_window) nvn_vk_diag_report_window();
                 if (rp_shader_tally_window) rp_shader_tally_window();
-                char pb[1024];
-                if (rp_pipe_fail_summary(pb, sizeof pb)) nvn_plat_log(NVN_PLAT_LOG_INFO, "present", pb);
+                { char pb[1024]; if (rp_pipe_fail_summary(pb, sizeof pb)) nvn_plat_log(NVN_PLAT_LOG_INFO, "present", pb); }   // 图形管线失败分类：有新失败 / 新挡下的窗口才打
                 t_status = now;
             }
             if (perf_diag) {
