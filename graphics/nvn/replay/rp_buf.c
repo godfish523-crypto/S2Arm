@@ -234,6 +234,41 @@ static void stale_clear(struct mirror *m, uint64_t k) {
     m->stale[w] &= ~(1ull << (k & 63));
     if (!m->stale[w]) m->stale_sum[w >> 6] &= ~(1ull << (w & 63));
 }
+static void stale_clear_range(struct mirror *m, uint64_t p, uint64_t q) {
+    for (uint64_t w = p >> 6; w <= q >> 6; w++) {
+        const uint64_t lo = w == (p >> 6) ? (p & 63) : 0;
+        const uint64_t hi = w == (q >> 6) ? (q & 63) : 63;
+        const uint64_t mask = hi - lo == 63 ? ~0ull : ((1ull << (hi - lo + 1)) - 1) << lo;
+        m->stale[w] &= ~mask;
+        if (!m->stale[w]) m->stale_sum[w >> 6] &= ~(1ull << (w & 63));
+    }
+}
+// 弱链接[replay]：nvn_dirty_protect_armed
+int nvn_dirty_protect_armed(const void *addr, size_t len) __attribute__((weak));
+static int g_dirty_fast_clear = -1;
+static unsigned g_dirty_fast_clear_k;
+static int dirty_fast_clear_on(void) {
+    int on = __atomic_load_n(&g_dirty_fast_clear, __ATOMIC_RELAXED);
+    if (on >= 0) {
+        const unsigned k = __atomic_load_n(&g_dirty_fast_clear_k, __ATOMIC_RELAXED) + 1;
+        __atomic_store_n(&g_dirty_fast_clear_k, k, __ATOMIC_RELAXED);
+        if (k & 255) return on;
+    }
+    on = nvn_plat_flag("nvk_dirty_fast_clear", 1) != 0;
+    __atomic_store_n(&g_dirty_fast_clear, on, __ATOMIC_RELAXED);
+    return on;
+}
+#ifdef S2A_DIRTY_FAST_CLEAR_TEST
+static void rp_buf_dirty_fast_clear_reset_for_test(void) {
+    __atomic_store_n(&g_dirty_fast_clear, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dirty_fast_clear_k, 0, __ATOMIC_RELAXED);
+}
+#endif
+int rp_hitch_mp_line(char *b, size_t n, uint64_t calls, uint64_t pages, uint64_t ns) {
+    if (!b || !n) return 0;
+    return snprintf(b, n, "长帧写保护：mp_n=%llu mp_pg=%llu mp_ms=%.2f",
+                    (unsigned long long)calls, (unsigned long long)pages, (double)ns / 1e6);
+}
 struct log_fill { struct shadow *s; struct mirror *m; uint64_t n; };
 static void log_event(void *user, uintptr_t a, uintptr_t b) {   // 事件 [a, b)：宿主页对齐地址，裁到这个池
     struct log_fill *f = user; struct shadow *s = f->s; const size_t ps = nvn_dirty_page_size();
@@ -945,12 +980,18 @@ static void rec_page(const char *what, const struct shadow *s, const struct mirr
                           (unsigned long long)((s->page0 >> 12) + j * (nvn_dirty_page_size() >> 12)), (int)(m - s->m), extra);
     rp_rec_note(b);
 }
-static inline void sync_cpu_run(struct shadow *s, struct mirror *m, const uint8_t *mem, uint64_t size, uint64_t i, uint64_t j) {
+static inline int sync_cpu_run(struct shadow *s, struct mirror *m, const uint8_t *mem, uint64_t size, uint64_t i, uint64_t j) {
         const size_t ps = nvn_dirty_page_size();
         uintptr_t a = s->page0 + (uintptr_t)(i * ps), b = s->page0 + (uintptr_t)((j + 1) * ps);   // 这一串脏页，裁到池的范围
         if (a < (uintptr_t)mem) a = (uintptr_t)mem;
         if (b > (uintptr_t)mem + size) b = (uintptr_t)mem + size;
-        nvn_dirty_protect((const void *)a, b - a); uint64_t st = nvn_dirty_now(); if (!st) st = 1;   // 先保护、取代号、再读
+        int armed = 0;
+        if (dirty_fast_clear_on() && nvn_dirty_protect_armed) {
+            armed = nvn_dirty_protect_armed((const void *)a, b - a);
+        } else {
+            nvn_dirty_protect((const void *)a, b - a);
+        }
+        uint64_t st = nvn_dirty_now(); if (!st) st = 1;   // 先保护、取代号、再读
         // 正在拷回的段数多于登记数（表满 16 段没记上）→ 说不清哪段在拷，按原口径整池退回录拷贝
         const uint64_t lo = a - (uintptr_t)mem, hi = b - (uintptr_t)mem;
         const int landing = landing_hit(s, lo, hi);   // 这一段里有没有正在锁外拷回的区间与 [a,b) 相交（表满说不清按有算）：有就只能退回录拷贝
@@ -984,15 +1025,16 @@ static inline void sync_cpu_run(struct shadow *s, struct mirror *m, const uint8_
         for (uint64_t k = i; k <= j; k++) { m->synced[k] = st; m->sub[k] = last; }
         g_sync_bytes += b - a; g_sync_runs++; rp_perf_add(RP_PERF_BUF_SYNC_KB, (b - a) / 1024);
         g_tl_sync++; g_tl_sync_at = a; g_tl_sync_how = (m->path == MP_LOG ? 1 : 0) | (s->untracked ? 2 : 0);
+        return armed;
 }
-static inline void sync_run(struct gw_cursor *cursor, struct shadow *s, struct mirror *m, const uint8_t *mem, uint64_t size, uint64_t i, uint64_t j) {
+static inline int sync_run(struct gw_cursor *cursor, struct shadow *s, struct mirror *m, const uint8_t *mem, uint64_t size, uint64_t i, uint64_t j) {
     if (!s->ngw || !land_noresync_on()) {
-        sync_cpu_run(s, m, mem, size, i, j);
-        return;
+        return sync_cpu_run(s, m, mem, size, i, j);
     }
     const size_t ps = nvn_dirty_page_size();
     const int mi = (int)(m - s->m);
     uint64_t skipped = 0;
+    int all_armed = 1;
     for (uint64_t k = i; k <= j;) {
         uint64_t bytes;
         if (gw_covers_page(cursor, s, mi, k, ps, &bytes)) {
@@ -1005,9 +1047,10 @@ static inline void sync_run(struct gw_cursor *cursor, struct shadow *s, struct m
         }
         const uint64_t first = k++;
         while (k <= j && !gw_covers_page(cursor, s, mi, k, ps, &bytes)) k++;
-        sync_cpu_run(s, m, mem, size, first, k - 1);
+        if (!sync_cpu_run(s, m, mem, size, first, k - 1)) all_armed = 0;
     }
     if (skipped) rp_perf_add(RP_PERF_BUF_SYNC_GW_KB, skipped / 1024);
+    return all_armed;
 }
 static int resolve_part_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size, struct shadow *s, struct mirror *m, int count_resolve);
 // 收日志事件和重建只在序号缓存未命中时发生；回放的旧页位图独立于日志游标。
@@ -1036,8 +1079,9 @@ enum { RP_BUF_LOG_RUN_MAX_PAGES = 4096u };   // 单次跨字合并上限（4 KiB
 static void resolve_log_flush_run(struct gw_cursor *cursor, struct shadow *s, struct mirror *m,
                                   const uint8_t *mem, uint64_t size, size_t ps,
                                   uint64_t run_lo, uint64_t run_hi, uint64_t *pages) {
-    sync_run(cursor, s, m, mem, size, run_lo, run_hi);
+    const int all_armed = sync_run(cursor, s, m, mem, size, run_lo, run_hi);
     *pages += run_hi - run_lo + 1;
+    if (all_armed) { stale_clear_range(m, run_lo, run_hi); return; }   // 整段都确认加上保护（nvk_dirty_fast_clear）：整段批量清旧位，不再逐页查
     for (uint64_t k = run_lo; k <= run_hi; k++) {   // 此刻只读的页才清：之后的写必然进日志；被并发解保护挡住的页留着，下次再同步
         if (m->stale[k >> 6] >> (k & 63) & 1) {
             if (nvn_dirty_page_armed(s->span, (const void *)(s->page0 + (uintptr_t)(k * ps)))) stale_clear(m, k);

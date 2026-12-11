@@ -64,6 +64,10 @@ static uint64_t g_gap_over33;   // 超过 33 毫秒的帧数（精确按纳秒�
 // 这里按弱引用处理（同 rp_entry.c 的 nvn_ft_written）：没有实现时这一项显示 0，不改变既有日志与回放语义。
 // 只在上屏线程、只在长帧日志打开时查（nvn_gpu_stats 要锁后端、走一遍统计表）。
 extern void nvn_gpu_stats(nvn_gpu_stat_fn fn, void *user, int take) __attribute__((weak));
+// 弱链接[replay]：nvn_dirty_mp_stats
+extern void nvn_dirty_mp_stats(uint64_t *calls, uint64_t *pages, uint64_t *ns) __attribute__((weak));
+static uint64_t g_mp_last_c, g_mp_last_p, g_mp_last_ns;
+static int g_mp_last_init;
 struct plc_ns_rd { uint64_t ns; int got; };
 static uint64_t g_plc_ns_last;   // 上次取到的累计值（只在 [上屏] 动）
 static void plc_ns_cb(void *user, const char *name, uint64_t value) {
@@ -97,11 +101,25 @@ static void frame_gap_note(void) {
     if (hl) {
         uint64_t fr[RP_FR_N]; rp_fr_perf_take(fr);   // 本帧分项：与回放账同一个帧边界，每帧只取一次
         fr[RP_FR_PLC] = plc_save_ns_frame();          // 管线缓存写盘：后端统计项的帧差分
+        uint64_t mp_dc = 0, mp_dp = 0, mp_dns = 0;
+        if (nvn_dirty_mp_stats) {
+            uint64_t mc = 0, mp = 0, mns = 0;
+            nvn_dirty_mp_stats(&mc, &mp, &mns);
+            if (g_mp_last_init) {
+                mp_dc = mc - g_mp_last_c; mp_dp = mp - g_mp_last_p; mp_dns = mns - g_mp_last_ns;
+            }
+            g_mp_last_c = mc; g_mp_last_p = mp; g_mp_last_ns = mns; g_mp_last_init = 1;
+        }
         static int hms = -1; if (hms < 0) { hms = nvn_plat_flag("nvk_hitch_ms", 80); if (hms < 1) hms = 80; }   // 长帧日志的门槛（毫秒，缺省 80）：查 25–30 毫秒级的顿卡时调低
         if (d > (uint64_t)hms * 1000000ull) {
             char lb[768];
             rp_hitch_line(lb, sizeof lb, d, ex, dr, sb, fr);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "present", lb);
+            if (nvn_dirty_mp_stats) {
+                char mpb[160];
+                rp_hitch_mp_line(mpb, sizeof mpb, mp_dc, mp_dp, mp_dns);
+                nvn_plat_log(NVN_PLAT_LOG_INFO, "present", mpb);
+            }
         }
     }
 }
