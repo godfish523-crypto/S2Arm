@@ -1316,7 +1316,7 @@ static void seg_give_memo(struct desc_memo *m) {
 // 非标准大小的块不进表、照旧销毁；诊断开关 nvk_stg_std=0 退回旧行为（开会话时读一次，同一局里对照要重开会话），缺省开。
 // 池镜像同步的暂存（nvn_gpu_buf_write）另有一条账，见 stg_chunk 一节：一笔写按标准块大小切开，切出来的标准块都走这张表回收，
 // 表容量放大到 SEGPOOL_STG_BIG_N 个位置（原先 32 个）。
-enum { SEGPOOL_STG_BIG_N = 256, SEGPOOL_Q_N = 16 };
+enum { SEGPOOL_STG_BIG_N = 256, SEGPOOL_Q_N = 24, REPORT_TS_PREWARM_N = 2 };
 static struct nvn_gpu_buf_s *g_seg_stg[SEGPOOL_STG_BIG_N]; static uint32_t g_seg_nstg;
 static int g_seg_stg_std = 1;   // 只留标准大小（开会话时读 nvk_stg_std；持 g_seg_mu 读写）
 // 暂存写读数（开会话清零，原子累加）：0 写缓冲笔数；1 写入字节；2 拷贝命令条数；3 一笔超过一个标准块的笔数；4 新建暂存块个数；5 新建暂存块字节
@@ -1358,6 +1358,40 @@ static void seg_give_q(VkQueryPool q, uint32_t n, VkQueryType t) {
         pthread_mutex_unlock(&g_seg_mu);
     }
     if (!kept) vkDestroyQueryPool(g.d, q, NULL);
+}
+// 会话开启预热 2 个 64 槽 VK_QUERY_TYPE_TIMESTAMP 查询池进 g_seg_q（<4 KiB），消除首帧首用 nvn_gpu_timestamp() 的冷建池毛刺。
+// 开关 debug.s2a.nvk_seg_prewarm（缺省 1，与段级热池共开关）；仅在设备支持校准时间戳（g.report_calibrate != NULL）且段池回收开启时预热。
+// 不递增运行期 SEGC_QNEW；会话关闭由 seg_drain() 统一销毁。
+static void report_ts_q_prewarm(void) {
+    if (!g_open || g.closing || !g.report_calibrate) return;
+    if (!nvn_plat_flag("nvk_seg_prewarm", 1) || !seg_reuse_on()) return;
+    VkQueryPoolCreateInfo qi = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount = NVN_GPU_TIMESTAMP_SLOTS,
+    };
+    uint32_t made = 0;
+    for (uint32_t i = 0; i < REPORT_TS_PREWARM_N; i++) {
+        VkQueryPool qp = VK_NULL_HANDLE;
+        if (vkCreateQueryPool(g.d, &qi, NULL, &qp) != VK_SUCCESS) break;
+        int kept = 0;
+        pthread_mutex_lock(&g_seg_mu);
+        if (!g_seg_closed && g_seg_nq < SEGPOOL_Q_N) {
+            g_seg_q[g_seg_nq].q = qp;
+            g_seg_q[g_seg_nq].n = NVN_GPU_TIMESTAMP_SLOTS;
+            g_seg_q[g_seg_nq].t = VK_QUERY_TYPE_TIMESTAMP;
+            g_seg_nq++;
+            kept = 1;
+        }
+        pthread_mutex_unlock(&g_seg_mu);
+        if (!kept) { vkDestroyQueryPool(g.d, qp, NULL); break; }
+        made++;
+    }
+    if (made) {
+        char m[96];
+        snprintf(m, sizeof m, "时间戳查询池预热：%u × %u 槽", made, (unsigned)NVN_GPU_TIMESTAMP_SLOTS);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", m);
+    }
 }
 static uint64_t tex_stg_round_cap(uint64_t cap);
 static struct nvn_gpu_buf_s *tex_stg_take(uint64_t bytes);
@@ -3946,6 +3980,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     bcdec_prewarm_open();
     g_open = 1;
     tex_stg_prewarm();   // 只在这里轻触；不放进首个游戏帧（nvk_stg_pretouch=0 可关闭）
+    report_ts_q_prewarm();   // 预热 2×64 槽 report_ts 时间戳查询池进 g_seg_q（nvk_seg_prewarm=0 可关闭）
     return rc(NVN_GPU_OK);
 }
 

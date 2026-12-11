@@ -1271,8 +1271,8 @@ static void post_report(uint64_t addr, uint32_t type) {
             }
             if (s->ts_current && s->ts_current->count < NVN_GPU_TIMESTAMP_SLOTS) {
                 p.ts = s->ts_current; p.slot = p.ts->count++; p.dev = (uint8_t)dev;
-                if (!dev) rp_pass_flush(g_cmd); // 延后折叠的清除须先于这个报告；不跨报告位置重排。设备钟那条不收：它只用来拉开先后，折叠着的清除挪到这条之后差不到一次清除的时间，
-                                                // 收了每帧多拆 14–23 个通道（真机平原 / 洞里两局：187.9 → 211.1、125.4 → 139.3），洞里静止周期 +5.8%
+                if (!dev && !nvn_plat_flag("nvk_report_ts_no_flush", 1)) rp_pass_flush(g_cmd); // 开关 nvk_report_ts_no_flush 缺省 1：校准时间戳路径同样不强收通道与挂起清除，
+                                                // 与设备钟路径同口径（nvn_gpu_timestamp 合法录在通道内，挂起清除由后续绘制折入或提交末/读边界落地；0 = 旧 rp_pass_flush 供 ABBA 对照）
                 nvn_gpu_timestamp(g_cmd, p.slot, type);
             }
         }
