@@ -489,6 +489,7 @@ static int jump_slot_addend(void) {
 }
 void s2a_nro_table_load(const char *dir); const char *s2a_nro_defer_lookup(const char *name);   // nrodefer.c：romfs NRO 导出表
 uint64_t s2a_direct_lookup(const char *name);
+__attribute__((weak)) uint64_t s2a_guest_why_import(const char *name, uint64_t v) { (void)name; return v; }   // guest_why.c 强定义；只链装载器的单测用这份原样返回的
 #if !defined(__ANDROID__) && !defined(__OHOS__)
 uint64_t s2a_direct_stub(const char *name);   // gfxmode.c：找遍之后，直连模式下 gl* 核心名的安全空实现
 #endif
@@ -668,6 +669,7 @@ static void relocate(module_t *m) {
 #endif
                 v = s2a_direct_lookup(nm);   // 直连模式（gfxmode.c）：游戏导入的 nvnBootstrapLoader 解析到直连图形层；通用模式恒 0，走下面原路径
                 if (!v) v = resolve_global(nm);
+                if (v) v = s2a_guest_why_import(nm, v);   // __assert_fail / __cxa_throw 先经记录桩再进游戏 sdk（guest_why.c：中止时写明断言 / 异常原文）
                 if (!v) { void *f = s2a_libc_lookup(nm); if (f) { v = (uint64_t)sw_xstack_wrap(nm, f); nlibc++; } }
 #if !defined(__ANDROID__) && !defined(__OHOS__)   // 安卓/鸿蒙没有直连 GL 层（s2a_direct_lookup 在 android/native 自给）
                 if (!v && !s2a_nro_defer_lookup(nm)) v = s2a_direct_stub(nm);   // 都没定义（romfs NRO 也没有）的 gl* 核心名：安全空实现；GL 驱动的带下划线名 _gl* / _egl* 去掉下划线交 GL 层。放最后免得顶掉游戏模块自己的定义（#601）
