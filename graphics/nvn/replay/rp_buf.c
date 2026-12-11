@@ -188,6 +188,7 @@ static void ep_bump(void) { __atomic_add_fetch(&g_buf_ep, 1, __ATOMIC_RELEASE); 
 uint64_t rp_buf_epoch(void) { return __atomic_load_n(&g_buf_ep, __ATOMIC_ACQUIRE); }
 static _Thread_local uint64_t g_tl_sync, g_tl_sync_at, g_tl_logev, g_tl_rebuild, g_tl_evin, g_tl_ev_a, g_tl_ev_b, g_tl_cur0, g_tl_cur1, g_tl_prev_ser, g_tl_prev_gap, g_tl_ev_ser; static _Thread_local int g_tl_sync_how;   // g_tl_ev_ser：这一轮读到事件的那几次读，读的时候日志序号最大是多少
 static uint64_t g_rdk;   // 读数：镜像日志被读的总次数（持 g_bmu 加）
+// 弱链接[replay]：nvn_dirty_log_serial
 uint64_t nvn_dirty_log_serial(int *settled) __attribute__((weak));   // + 本线程从脏页日志读到的事件数 / 日志读失败重建次数   // 本线程真同步的次数 / 最近一次的游戏地址（比对档只认本线程：别的线程的同步不是这一笔的）
 uint64_t rp_buf_thread_syncs(uint64_t *last_addr) { if (last_addr) *last_addr = g_tl_sync_at; return g_tl_sync; }
 int rp_buf_thread_sync_how(void) { return g_tl_sync_how; }
@@ -795,6 +796,7 @@ static void gpu_write_land(uint64_t pool_key, uint64_t id, int ok, const uint8_t
 // （顶点流按整段绑定范围记，一次 70–1182 页）下包络盖住大半个池，本次提交没读过的页也被判成读过，第一次同步就进主段、
 // 切通道加全屏障（实测一款游戏的室内场景每帧 228 次，GPU 忙 45 ms 里约 2/3 在绘制以外）。
 // 表长不了（内存不足）时整份镜像按「全读过」算：只会多走有序传输，不会漏。
+// 弱链接[replay]：rp_test_readset_grow_fail
 int rp_test_readset_grow_fail(void) __attribute__((weak));   // 宿主用例的替身钩子（弱符号，生产里没有实现）：非 0 时区间表扩容当作失败
 static void mirror_note_read(struct mirror *m, uint64_t lo, uint64_t hi) {
     struct read_set *x = &m->reads; const uint64_t sub = rp_sub_serial();
@@ -857,6 +859,8 @@ static int mirror_sync_class(const struct shadow *s, const struct mirror *m, uin
 // 逐段各抢一次全局锁时「找池取镜像」在重叠档读到 13.7–16.6 毫秒/帧（5627 次、每次约 2.4 微秒）——
 // 大头是这把锁与完成线程（落地 GPU 写）互抢，所以另给批量入口，一笔绘制只抢一次。
 // 把第 i..j 页（池内页号，含）这一串从游戏内存同步进镜像：先保护、取代号、再读；记下同步代号与所在提交（两条核对路共用）。
+// 弱链接[replay]：rp_rec_want
+// 弱链接[replay]：rp_rec_note
 int rp_rec_want(void) __attribute__((weak));               // 逐帧记录（rp_draw.c）：本笔要不要逐页记同步判定；只编回放核一部分的单测不链它
 void rp_rec_note(const char *line) __attribute__((weak));
 static void rec_page(const char *what, const struct shadow *s, const struct mirror *m, uint64_t i, uint64_t j, int extra) {
@@ -930,6 +934,19 @@ static inline void sync_run(struct gw_cursor *cursor, struct shadow *s, struct m
     if (skipped) rp_perf_add(RP_PERF_BUF_SYNC_GW_KB, skipped / 1024);
 }
 static int resolve_part_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size, struct shadow *s, struct mirror *m, int count_resolve);
+enum { RP_BUF_LOG_RUN_MAX_PAGES = 4096u };   // 单次跨字合并上限（4 KiB 页 = 16 MiB，16 KiB 页 = 64 MiB）：把大池首次/整段同步从 ~1000 次独立 mprotect + g_submit_mu 压成少量整段，同时防单段过大或算术溢出
+static void resolve_log_flush_run(struct gw_cursor *cursor, struct shadow *s, struct mirror *m,
+                                  const uint8_t *mem, uint64_t size, size_t ps,
+                                  uint64_t run_lo, uint64_t run_hi, uint64_t *pages) {
+    sync_run(cursor, s, m, mem, size, run_lo, run_hi);
+    *pages += run_hi - run_lo + 1;
+    for (uint64_t k = run_lo; k <= run_hi; k++) {   // 此刻只读的页才清：之后的写必然进日志；被并发解保护挡住的页留着，下次再同步
+        if (m->stale[k >> 6] >> (k & 63) & 1) {
+            if (nvn_dirty_page_armed(s->span, (const void *)(s->page0 + (uintptr_t)(k * ps)))) stale_clear(m, k);
+                    else ep_bump();   // 加保护没落地、旧页留着：下次同一段照样重传，之后的写也不进日志，解析结果不给下一笔沿用（nvk_draw_same；20 空格对齐 rp_draw_same_test 负控锚点）
+        }
+    }
+}
 // 脏页追加日志这条路的解析（见 log_arm 一节）：不逐页比代号，只灌新事件、在旧页位图里求交。
 static int resolve_log(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size, struct shadow *s, struct mirror *m) {
     rp_perf_add(RP_PERF_RES_N, 1);
@@ -941,32 +958,60 @@ static int resolve_log(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t
     } else { rp_perf_add(RP_PERF_BUF_LOG_EV, f.n); g_tl_logev += f.n; if (f.n) { g_tl_cur0 = cur0; g_tl_cur1 = m->log_cur; g_tl_prev_ser = prev_ser; g_tl_prev_gap = m->rd_k - prev_k; if (rser > g_tl_ev_ser) g_tl_ev_ser = rser; } }
     const size_t ps = nvn_dirty_page_size();
     const uint64_t p = ((uintptr_t)addr - s->page0) / ps, q = ((uintptr_t)addr + len - 1 - s->page0) / ps;
+    const uint64_t w_lo = p >> 6, w_hi = q >> 6;
     struct gw_cursor cursor = {0};
     uint64_t words = 0, pages = 0;
-    for (uint64_t w = p >> 6; w <= q >> 6;) {   // 每次跳到下一个非零字：汇总字为 0 的整 4096 页一步跨过
+    int has_run = 0;
+    uint64_t run_lo = 0, run_hi = 0;
+    for (uint64_t w = w_lo; w <= w_hi;) {   // 每次跳到下一个非零字：汇总字为 0 的整 4096 页一步跨过
         const uint64_t sw = w >> 6, sbits = m->stale_sum[sw] >> (w & 63);
         words++;
-        if (!sbits) { w = (sw + 1) << 6; continue; }
-        w += (uint64_t)__builtin_ctzll(sbits);
-        if (w > q >> 6) break;
+        if (!sbits) {
+            if (has_run) { resolve_log_flush_run(&cursor, s, m, mem, size, ps, run_lo, run_hi, &pages); has_run = 0; }
+            w = (sw + 1) << 6;
+            continue;
+        }
+        const uint64_t skip = (uint64_t)__builtin_ctzll(sbits);
+        if (skip) {
+            if (has_run) { resolve_log_flush_run(&cursor, s, m, mem, size, ps, run_lo, run_hi, &pages); has_run = 0; }
+            w += skip;
+            if (w > w_hi) break;
+        }
         uint64_t bits = m->stale[w];
-        if (w == p >> 6) bits &= ~0ull << (p & 63);
-        if (w == q >> 6 && (q & 63) != 63) bits &= (1ull << ((q & 63) + 1)) - 1;
-        while (bits) {   // 字内连续的旧页成一串同步
-            const uint64_t i = (w << 6) + (uint64_t)__builtin_ctzll(bits);
-            uint64_t j = i; while (j + 1 <= q && j + 1 < ((w + 1) << 6) && (bits >> ((j + 1) & 63) & 1)) j++;
-            sync_run(&cursor, s, m, mem, size, i, j);
-            pages += j - i + 1;
-            for (uint64_t k = i; k <= j; k++) {   // 此刻只读的页才清：之后的写必然进日志；被并发解保护挡住的页留着，下次再同步
-                bits &= ~(1ull << (k & 63));
-                if (m->stale[w] >> (k & 63) & 1) {
-                    if (nvn_dirty_page_armed(s->span, (const void *)(s->page0 + (uintptr_t)(k * ps)))) stale_clear(m, k);
-                    else ep_bump();   // 加保护没落地、旧页留着：下次同一段照样重传，之后的写也不进日志，解析结果不给下一笔沿用（nvk_draw_same）
+        if (w == w_lo) bits &= ~0ull << (p & 63);
+        if (w == w_hi && (q & 63) != 63) bits &= (1ull << ((q & 63) + 1)) - 1;
+        if (!bits) {
+            if (has_run) { resolve_log_flush_run(&cursor, s, m, mem, size, ps, run_lo, run_hi, &pages); has_run = 0; }
+            w++;
+            continue;
+        }
+        while (bits) {   // 跨 64 页字合并连续脏区间，把逐字拆碎的 mprotect / 镜像同步并成整段
+            const unsigned lo_bit = (unsigned)__builtin_ctzll(bits);
+            const uint64_t shifted = bits >> lo_bit;
+            const unsigned run_len = shifted == ~0ull ? 64u : (unsigned)__builtin_ctzll(~shifted);
+            const uint64_t i = (w << 6) + lo_bit, j = i + run_len - 1;
+            bits &= run_len == 64u ? 0ull : ~(((1ull << run_len) - 1) << lo_bit);
+            if (has_run && i == run_hi + 1) {
+                const uint64_t cap_hi = run_lo + RP_BUF_LOG_RUN_MAX_PAGES - 1;
+                if (j <= cap_hi) {
+                    run_hi = j;
+                } else {
+                    resolve_log_flush_run(&cursor, s, m, mem, size, ps, run_lo, cap_hi, &pages);
+                    run_lo = cap_hi + 1;
+                    run_hi = j;
                 }
+            } else {
+                if (has_run) resolve_log_flush_run(&cursor, s, m, mem, size, ps, run_lo, run_hi, &pages);
+                run_lo = i; run_hi = j; has_run = 1;
+            }
+            if (run_hi - run_lo + 1 >= RP_BUF_LOG_RUN_MAX_PAGES) {
+                resolve_log_flush_run(&cursor, s, m, mem, size, ps, run_lo, run_hi, &pages);
+                has_run = 0;
             }
         }
         w++;
     }
+    if (has_run) resolve_log_flush_run(&cursor, s, m, mem, size, ps, run_lo, run_hi, &pages);
     rp_perf_add(RP_PERF_BUF_LOG_WORDS, words);
     if (pages) { rp_perf_add(RP_PERF_BUF_SLOW_N, 1); rp_perf_add(RP_PERF_BUF_PAGES_N, pages); } else rp_perf_add(RP_PERF_BUF_FAST_N, 1);
     return 1;
@@ -1045,6 +1090,7 @@ static struct mirror *resolve_locked(uint64_t addr, uint64_t len, const uint8_t 
 }
 // 宿主用例的替身钩子（弱符号，生产里没有实现）：返回非 0 时解析一律失败，
 // 用来构造「准备阶段给不出镜像」这条只能靠故障注入覆盖的路径。
+// 弱链接[replay]：rp_test_buf_resolve_block
 int rp_test_buf_resolve_block(void) __attribute__((weak));
 
 int rp_buf_resolve(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf *buf, uint64_t *off) {
