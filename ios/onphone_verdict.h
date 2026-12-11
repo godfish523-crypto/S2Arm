@@ -29,6 +29,30 @@ double s2a_opp_s7_frac(const char *phase, long done, long total, long *keys);
 //   后面没开始的段加先验。总进度 = 已用 / (已用 + 本值)：按时间算，不按固定权重
 double s2a_opp_eta(int n, const double *prior, const int *done, int cur, double frac, double cur_elapsed, int *rated);
 
+// 验收用测试开关 S2A_ONPHONE_ACTION（tests/真机契约.md；只有 devicectl 起 App 能带环境变量，玩家点开不会有）：解析成出包页上的一个按钮动作。
+//   open = 游戏库「在这台 iPhone 上出包」；pack:<Documents 下相对路径> = 选好这个原件开始出包；keys:<相对路径> = 选好这份密钥；
+//   resume = 出包页「继续 / 重试」；discard = 出包页「放弃 / 取消」并确认。pack / keys 把 docs/<相对路径> 写进 path。
+//   v 空 / NULL → S2A_OPA_NONE；动作不认得、路径空 / 绝对 / 含 .. 段、path 放不下 → S2A_OPA_BAD（不猜，照原文报）。
+enum { S2A_OPA_BAD = -1, S2A_OPA_NONE = 0, S2A_OPA_OPEN, S2A_OPA_PACK, S2A_OPA_KEYS, S2A_OPA_RESUME, S2A_OPA_DISCARD };
+int s2a_opp_test_action(const char *v, const char *docs, char *path, size_t cap);
+// 手机出包要不要关自动锁屏（12-11：出包在跑、App 在前台就不锁屏，不管出包页开没开——锁屏就等于暂停出包）：
+//   state 是 onphone_pack.h 的 S2A_OPP_*；在跑 / 正在暂停（还没走到检查点）→ 1，其余（停着、出完、失败、取消、没活）→ 0
+int s2a_opp_keep_awake(int state);
+// 段 7 还要多少秒：phase 进度文件分步名，frac 分步完成比，rate 本分步近 300 秒每秒完成比（≤ 0 = 没测出），keys 着色器数，phase_elapsed 本分步已用秒；认不出 → −1
+double s2a_opp_s7_rem(const char *phase, double frac, double rate, long keys, double phase_elapsed);
+// 出包还要多少秒（总进度 = 已用 /（已用 + 它），只增不减；出包页「预计还要」也是它）。stage 当前段，running 它在不在跑，frac / stage_el 它的段内比例与已跑秒，
+//   s7 段 7 的下标，s7_rem 段 7 按分步速度估的剩余（< 0 = 还没测出）。规则：
+//   · 当前段没在跑：没做完就从它算起、按先验（续跑刚开始、段还没标在跑时也一样；12-11 真机：原先从下一段算起漏了段 7，1280 /（1280 + 26）= 98% 被锁死）
+//   · 段 7 在跑：分步速度测出来用 s7_rem（*rated = 1），没测出来按先验 ×（1 − frac）——不按段内比例外推（续跑时已编批次命中缓存、几秒冲到一半，外推剩余近 0）
+//   · 其余段在跑：s2a_opp_eta（有速度按速度、没速度按先验）
+double s2a_opp_total_eta(int n, const double *prior, const int *done, int stage, int running, double frac, double stage_el, int s7, double s7_rem, int *rated);
+
+// 出包终态文件 <工作目录>/pack.state（12-10）：脚本判「这一单出完没有、成没成」只认这个，不 grep 给人看的日志文案（文案一改就失效）。
+//   一行 JSON：{"run_id":"<本单号>","state":"running|ok|fail|cancelled","gid":"<游戏号>","stage":<段序号，从 1 起>}。
+//   run_id 每次「开始出包」新给一个、续跑沿用（存进续跑标记 job.json）；脚本起单前记下旧 run_id，只认 run_id 换了的终态，手机上留着的上一单不会误判。
+//   state 取值以外 → 返回 -1、out 置空；成功返回写入字节数
+int s2a_opp_state_json(const char *run_id, const char *state, const char *gid, int stage, char *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

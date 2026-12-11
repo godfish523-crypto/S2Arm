@@ -61,10 +61,12 @@ void nvn_plat_safepoint(void) {}
 static int g_upscale_flag = -1;   // -1 = 后端缺省（关），>= 0 = 读成这个值
 static int g_compute_warm = -1;
 static int g_tex_upload_pool_off;   // 只在打开旧暂存池对照会话时置位
+static int g_stg_pretouch_off;      // 冷分配用例在打开会话时关闭预触
 static int g_xfer_batch_off;       // C210 的逐条拷贝对照
 #ifdef S2A_PIPE_CREATION_FEEDBACK_TEST
 static int g_creation_feedback_off;
 #endif
+static int g_plc_test_game_only;   // C89/C907 逐条校验游戏管线达到阈值的时机
 static int g_plc_flag_off;   // C88：1 = 调试开关 nvk_pipe_cache 读成 0（管线缓存关）
 // C207：两套诊断窗口互不清零。用测试钩子仅启用绘制计时，不影响会话的 GPU 时间戳。
 // g_c207_cap = 1 时 nvn_plat_log 把「近 300 帧」读数里的描述符行存下来（g_c207_win），并核每一行「每笔读数」的每笔描述符条数 / 组数（g_c207_nlog、g_c207_badlog）。
@@ -90,6 +92,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_pool_rec") && g_pool_rec_flag >= 0) return g_pool_rec_flag;
     if (!strcmp(name, "nvk_compute_warm")) return g_compute_warm < 0 ? dflt : g_compute_warm;
     if (!strcmp(name, "nvk_tex_upload_pool") && g_tex_upload_pool_off) return 0;
+    if (!strcmp(name, "nvk_stg_pretouch") && g_stg_pretouch_off) return 0;
     if (!strcmp(name, "nvk_xfer_batch") && g_xfer_batch_off) return 0;
     if (!strcmp(name, "display_timing") && g_shown_timing_test) return 1;
     if (!strcmp(name, "nvk_dset_rec")) {
@@ -101,6 +104,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     // 整套用例在 nvk_fbdrop=2（自检档）下跑：视图销毁走快路之后再全表扫一遍，扫到残留（反查表没记到的帧缓冲）就报红，main 末尾核「残留 0」。
     if (!strcmp(name, "nvk_fbdrop") && g_fbdrop_flag != -2) return g_fbdrop_flag >= 0 ? g_fbdrop_flag : 2;   // -2 = 读成生产缺省（C201 核缺省档的行为）
     if (!strcmp(name, "nvk_stg_std") && g_stg_std_flag >= 0) return g_stg_std_flag;
+    if ((!strcmp(name, "nvk_gpu_deswizzle") || !strcmp(name, "nvk_bcdec_prewarm")) && g_plc_test_game_only) return 0;
     if (!strcmp(name, "nvk_pipe_cache") && g_plc_flag_off) return 0;
 #ifdef S2A_PIPE_CREATION_FEEDBACK_TEST
     if (!strcmp(name, "nvk_pipe_creation_feedback") && g_creation_feedback_off) return 0;
@@ -120,8 +124,17 @@ int nvn_plat_flag(const char *name, int dflt) {
 }
 static int g_shown_empty_logged;
 static unsigned g_msaa_log_2, g_msaa_log_8;
+#ifdef S2A_PIPE_CACHE_TAIL_TEST
+static _Atomic unsigned g_cache_final_complete, g_cache_final_partial;
+#endif
 void nvn_plat_log(int level, const char *cls, const char *text) {
     (void)level;
+#ifdef S2A_PIPE_CACHE_TAIL_TEST
+    if (text && strstr(text, "driver_blob_final ")) {
+        g_cache_final_complete += strstr(text, " complete=1") != NULL;
+        g_cache_final_partial += strstr(text, " complete=0 partial=1") != NULL;
+    }
+#endif
     if (text && strstr(text, "msaa_fallback:")) {
         if (strstr(text, "请求 2 重采样")) g_msaa_log_2++;
         if (strstr(text, "请求 8 重采样")) g_msaa_log_8++;
@@ -283,14 +296,18 @@ static int g_plc_strip_tail;
 #ifdef S2A_PIPE_CACHE_TAIL_TEST
 static _Atomic unsigned char g_plc_tail_byte = 0xA5;
 static atomic_int g_plc_hold_write, g_plc_write_entered, g_plc_release_write;
-int __real_nvk_driver_cache_write(const char *, const uint8_t[16], const void *, size_t, char *, size_t);
-int __wrap_nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *data, size_t size,
+static _Atomic size_t g_plc_first_size, g_plc_return_limit;
+// 部分快照的局中跳过（cache_partial_midrun_skip）：钉住驱动报的完整大小，数取大小 / 取数据各几次
+static _Atomic size_t g_plc_fixed_size;
+static atomic_uint g_plc_size_queries, g_plc_data_gets;
+int __real_nvk_driver_cache_write(const char *, const uint8_t[16], const void *, size_t, int, char *, size_t);
+int __wrap_nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *data, size_t size, int partial,
                                   char *why, size_t why_size) {
     if (atomic_exchange(&g_plc_hold_write, 0)) {
         atomic_store(&g_plc_write_entered, 1);
         while (!atomic_load(&g_plc_release_write)) sched_yield();
     }
-    return __real_nvk_driver_cache_write(dir, uuid, data, size, why, why_size);
+    return __real_nvk_driver_cache_write(dir, uuid, data, size, partial, why, why_size);
 }
 #endif
 VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreatePipelineCache(VkDevice, const VkPipelineCacheCreateInfo *, const VkAllocationCallbacks *, VkPipelineCache *);
@@ -335,8 +352,24 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkGetPipelineCacheData(VkDevice device, Vk
     size_t rs = 0;   // 真数据大小
     r = __real_vkGetPipelineCacheData(device, cache, &rs, NULL);
     if (r != VK_SUCCESS) return r;
-    if (!data) { *size = rs + extra; return VK_SUCCESS; }
-    size_t cap = *size, w = cap < rs ? cap : rs;
+    if (!data) {
+        *size = rs + extra;
+#ifdef S2A_PIPE_CACHE_TAIL_TEST
+        size_t first_size = atomic_exchange(&g_plc_first_size, 0);
+        if (first_size) *size = first_size;
+        size_t fixed_size = atomic_load(&g_plc_fixed_size);
+        if (fixed_size) *size = fixed_size;
+        atomic_fetch_add(&g_plc_size_queries, 1);
+#endif
+        return VK_SUCCESS;
+    }
+    size_t cap = *size;
+#ifdef S2A_PIPE_CACHE_TAIL_TEST
+    atomic_fetch_add(&g_plc_data_gets, 1);
+    size_t returned_limit = atomic_load(&g_plc_return_limit);
+    if (returned_limit && returned_limit < cap) cap = returned_limit;
+#endif
+    size_t w = cap < rs ? cap : rs;
     r = plc_real_get(device, cache, &w, data);
     if (r != VK_SUCCESS && r != VK_INCOMPLETE) return r;
     size_t fill = 0;
@@ -975,6 +1008,11 @@ static void c1581_report_probe_timeout(void) {
     CHECK(g_report_probe_test.destroys == 0,
           "校时探针：首次超时后命令池必须保活，销毁次数=%u", g_report_probe_test.destroys);
     if (opened && g_report_probe_test.timeouts == 1 && !g_report_probe_test.destroys) {
+        // 慢驱动（CI 的 lavapipe）上 open 返回时探针可能还没完成：close(0) 的真实等待得 VK_TIMEOUT，替身不计「藏完成」，
+        //   第二次藏完成落到 close(5 s)，后端一直开着、后续用例全 -1006（#3007）。先用真实入口等到 fence 完成，计数与断言不变。
+        PFN_vkWaitForFences real_wait = (PFN_vkWaitForFences)vkGetDeviceProcAddr(g_dev.device, "vkWaitForFences");
+        CHECK(real_wait && real_wait(g_dev.device, 1, &g_report_probe_test.fence, VK_TRUE, 5000000000ull) == VK_SUCCESS,
+              "校时探针：close(0) 前探针 fence 须在 5 秒内完成");
         const nvn_gpu_rc first = nvn_gpu_close(0, &err);
         CHECK(first.code == NVN_GPU_E_TIMEOUT && g_report_probe_test.timeouts == 2 && !g_report_probe_test.destroys,
               "校时探针：close 超时须保留命令池，rc=%d timeouts=%u 销毁次数=%u",
@@ -2170,11 +2208,11 @@ static void c197_bc_upload_in_segment(void) {
 
 // C198：同一段里大量 / 大尺寸 CPU BC 上传（三张 1024x1024 BC1 全 mip 链 + 一张 128x128x8 BC4 3D，共 41 片）。
 //   旧档按尺寸分配，大块随段释放，峰值不超过「压缩总量 + 每片对齐 + 两块标准块」。
-//   默认档每张 BC1 的首级 512 KiB 加对齐跨过桶边界，共占三个 1 MiB 桶，尾级和 BC4 切片都能放进已有块。
+//   默认档统一 16 MiB 块：三张 BC1 全链 + BC4 切片都在同一块里 bump，峰值就是一块。
 //   两档均核对 41 片解码临时图的保活与释放，并读回 BC1 两头 mip 和 BC4 全部八个切片。
 static nvn_gpu_tex make_tex_3d_levels(uint32_t w, uint32_t h, uint32_t depth, uint32_t levels, uint32_t fmt, uint32_t usage);
 static void c198_bc_bulk_upload(int pool_on) {
-    enum { N2 = 3, W2 = 1024, L2 = 11, W3 = 128, D3 = 8, STD = 256 * 1024, BUCKET = 1024 * 1024 };
+    enum { N2 = 3, W2 = 1024, L2 = 11, W3 = 128, D3 = 8, STD = 256 * 1024 };
     static const uint16_t col565[N2] = {0xf800, 0x07e0, 0x001f};
     static const uint8_t want[N2][4] = {{255,0,0,255},{0,255,0,255},{0,0,255,255}};
     nvn_gpu_tex tex[N2 + 1] = {0}; nvn_gpu_err e = {0}; nvn_gpu_rc r;
@@ -2216,8 +2254,8 @@ static void c198_bc_bulk_upload(int pool_on) {
     pthread_mutex_lock(&g_bc_track_mu); int img_peak = g_bc_img_peak; VkDeviceSize stage_peak = g_bc_stage_peak; pthread_mutex_unlock(&g_bc_track_mu);
     CHECK(img_peak == 2 * slices, "C198 段内应持有每片的临时图 + 输入图（%d 片 → %d 张），实得峰值 %d", slices, 2 * slices, img_peak);
     if (pool_on) {
-        CHECK(stage_peak == N2 * BUCKET, "C198 默认桶化暂存峰值：期望 %u → %llu 字节",
-              (unsigned)(N2 * BUCKET), (unsigned long long)stage_peak);
+        CHECK(stage_peak == (VkDeviceSize)(16u << 20), "C198 默认 16MiB 块暂存峰值：期望 %u → %llu 字节",
+              (unsigned)(16u << 20), (unsigned long long)stage_peak);
     } else {
         CHECK(stage_peak >= dedicated && stage_peak <= total + (VkDeviceSize)slices * 16 + 2u * STD,
               "C198 旧档新建暂存峰值 %llu 字节：应 ≥ 大切片合计 %llu、≤ 压缩总量 %llu + 对齐 + 两块标准块",
@@ -2245,7 +2283,7 @@ static void c198_bc_bulk_upload(int pool_on) {
     pthread_mutex_lock(&g_bc_track_mu); VkDeviceSize stage_left = 0;
     for (int k = 0; k < BC_TRACK_MAX; k++) if (g_bc_bufs[k] && g_bc_buf_size[k] != STD) stage_left += g_bc_buf_size[k];
     pthread_mutex_unlock(&g_bc_track_mu);
-    const unsigned want_left = pool_on ? N2 * BUCKET : 0;
+    const unsigned want_left = pool_on ? (16u << 20) : 0;   // 默认档段末把整块 16MiB 还给池，块还活着；旧档大块随段销毁
     CHECK(stage_left == want_left, "C198 段完成后大块暂存：期望 %u → %llu 字节",
           want_left, (unsigned long long)stage_left);
     g_bc_track = 0;
@@ -8207,12 +8245,13 @@ static void c82_occlusion(const char *dir) {
 
 // C90：无附件渲染通道（NVN 不挂任何目标照样绘制：片元只写存储 / 只为遮挡计数；真机一款大作每帧约 4 笔）。
 // 通道 0 个颜色槽、无深度，帧缓冲 32x24；管线不挂任何颜色格式；整屏三角形开遮挡计数。
-// 期望（手算）：后端**不**对核心声明 NVN_GPU_CAP_NO_ATTACH_PASS（#697 撤回，核心照旧跳过这些笔）；直接开零附件通道仍可用：槽 0 样本数 = 32 × 24 = 768。
+// 期望（手算）：后端对核心声明 NVN_GPU_CAP_NO_ATTACH_PASS（哑附件实现，#697 根修）；零附件通道照常计数：槽 0 样本数 = 32 × 24 = 768。
+//   第二遍：管线要 4 样本（NVN 光栅多重采样、不挂目标），哑附件 1 样本——set_pipe 不得报 msaa_pipeline_mismatch，遮挡按像素计仍 768。
 static uint64_t g_c90_occ; static uint32_t g_c90_n;
 static void c90_done(void *user, const nvn_gpu_done *d) { (void)user; g_c90_n = d->nocclusion; if (d->nocclusion && d->occlusion) g_c90_occ = d->occlusion[0]; on_done(NULL, d); }
 static void c90_no_attachment(const char *dir) {
     nvn_gpu_caps caps; nvn_gpu_caps_get(&caps);
-    CHECK(!(caps.caps & NVN_GPU_CAP_NO_ATTACH_PASS), "C90 后端不声明无附件通道（#697 撤回）");
+    CHECK(caps.caps & NVN_GPU_CAP_NO_ATTACH_PASS, "C90 后端声明无附件通道（哑附件实现）");
     nvn_gpu_shader vs = NULL, fs = NULL; void *vm = NULL, *fm = NULL;
     if (!load_shader_pair(dir, "tri3.vert", "solid_green.frag", NULL, NULL, &vs, &fs, &vm, &fm)) { CHECK(0, "C90 读不到 solid_green"); return; }
     nvn_gpu_buf vb = full_vb();
@@ -8236,6 +8275,27 @@ static void c90_no_attachment(const char *dir) {
         r = nvn_gpu_fence_wait(200, S2A_TEST_FENCE_NS, &e);
         CHECK(OK(r), "C90 wait：%d %s", r.code, e.why);
         CHECK(g_c90_n == 1 && g_c90_occ == 768, "C90 无附件通道样本数：%u 槽 %llu（期望 1 槽 768）", g_c90_n, (unsigned long long)g_c90_occ);
+    }
+    // 第二遍：零附件 + 管线 4 样本
+    nvn_gpu_pipe pipe4 = NULL; pd.samples = 4;
+    CHECK(OK(nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &pipe4, &e)), "C90 4 样本 pipe：%d %s", e.rc.code, e.why);
+    nvn_gpu_cmd c4 = NULL; nvn_gpu_cmd_desc cd4 = {1, "C90ms"};
+    CHECK(OK(nvn_gpu_cmd_begin(&cd4, &c4, &e)), "C90 4 样本 cmd_begin：%d %s", e.rc.code, e.why);
+    if (pipe4 && c4) {
+        nvn_gpu_pass_desc p; memset(&p, 0, sizeof p);
+        p.ncolor = 0; p.w = 32; p.h = 24; p.layers = 1; p.occlusion = 1;
+        nvn_gpu_pass_begin(c4, &p);
+        nvn_gpu_dyn dyn; full_dyn(&dyn); dyn.vp[0][2] = 32; dyn.vp[0][3] = 24; dyn.sc[2] = 32; dyn.sc[3] = 24;
+        nvn_gpu_draw_args da; memset(&da, 0, sizeof da); da.prim = 4; da.count = 3; da.instances = 1;
+        nvn_gpu_set_pipe(c4, pipe4); nvn_gpu_set_dyn(c4, &dyn); nvn_gpu_set_vbuf(c4, 0, vb, 0);
+        nvn_gpu_occlusion(c4, 0); nvn_gpu_draw(c4, &da); nvn_gpu_occlusion(c4, -1);
+        nvn_gpu_pass_end(c4);
+        g_c90_n = 0; g_c90_occ = ~0ull;
+        nvn_gpu_rc r = nvn_gpu_cmd_commit(c4, 201, c90_done, NULL, &e);
+        CHECK(OK(r), "C90 4 样本 commit：%d %s", r.code, e.why);
+        r = nvn_gpu_fence_wait(201, S2A_TEST_FENCE_NS, &e);
+        CHECK(OK(r), "C90 4 样本 wait：%d %s", r.code, e.why);
+        CHECK(g_c90_n == 1 && g_c90_occ == 768, "C90 零附件 4 样本管线：%u 槽 %llu（期望 1 槽 768，按哑附件 1 样本按像素计）", g_c90_n, (unsigned long long)g_c90_occ);
     }
     nvn_gpu_buf_release(vb, NULL, NULL);
     nvn_gpu_shader_release(vs); nvn_gpu_shader_release(fs); free(vm); free(fm);
@@ -9676,13 +9736,19 @@ static struct c88_run c88_session(const char *sdir, const char *cache_dir) {
     struct c88_run o; memset(&o, 0, sizeof o);
     struct plc_rec b = g_plc_rec;
     g_desc.cache_dir = cache_dir;
+    const uint32_t decode_mask = g_dev.bc_decode_mask;
+    g_dev.bc_decode_mask = 0;   // BC 后台编译由独立夹具覆盖；本例只比对指定管线。
     o.opened = open_backend();
+    g_dev.bc_decode_mask = decode_mask;
     g_desc.cache_dir = NULL;
     if (!o.opened) return o;
     // 会话准备可能创建内部计算管线（如 GPU 解排）；C88 验的是下列三条游戏管线。
     struct plc_rec ready = g_plc_rec;
+    struct c88_run startup = {0};
+    nvn_gpu_stats(c88_stat_cb, &startup, 0);
     c88_make_pipes(sdir);
     nvn_gpu_stats(c88_stat_cb, &o, 0);
+    o.st_made -= startup.st_made;
     nvn_gpu_err e;
     o.closed = OK(nvn_gpu_close(5000000000ull, &e));
     if (!o.closed) printf("C88 close 失败：%d %s\n", e.rc.code, e.why);
@@ -9880,7 +9946,9 @@ static double c89_now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTON
 static int c89_open(const char *dir, int nnew, int first_ms, int every_ms) {
     g_plc_thr_new = nnew; g_plc_thr_first_ms = first_ms; g_plc_thr_every_ms = every_ms;
     g_desc.cache_dir = dir;
+    g_plc_test_game_only = 1;
     int ok = open_backend();
+    g_plc_test_game_only = 0;
     g_desc.cache_dir = NULL;
     g_plc_thr_new = g_plc_thr_first_ms = g_plc_thr_every_ms = -1;
     return ok;
@@ -10253,6 +10321,101 @@ static void c907_expired_deadline_dispatches(const char *sdir) {
     c89_rm_tree(dir);
     printf("C907 已过期 deadline 仍派发写盘：已核对（%ld 字节）\n", d1.size);
 }
+// The driver wrapper emits an opaque tail behind the real Vulkan header. Reopen
+// through the real vkCreatePipelineCache, in a separate process, with all bytes.
+static int cache_bounded_restore(const char *dir, size_t expected) {
+    g_desc.host_device = &g_dev;
+    g_desc.app_label = "cache-bounded-restore";
+    const struct c89_st stats = c89_readback(dir);
+    CHECK(stats.loaded == expected && !stats.rejected && g_plc_rec.last_initial == expected && g_plc_rec.last_cache,
+          "bounded cache: restore expected %zu bytes, loaded=%llu rejected=%llu initial=%zu", expected,
+          (unsigned long long)stats.loaded, (unsigned long long)stats.rejected, g_plc_rec.last_initial);
+    CHECK(g_cache_final_complete == 0 && g_cache_final_partial == 1, "bounded cache: loaded partial must stay incomplete at Stop");
+    printf("bounded cache: new process restored %llu bytes\n", (unsigned long long)stats.loaded);
+    return g_fail ? 1 : 0;
+}
+
+// 部分快照落盘后，驱动报的完整大小不变时局中触发不再取数据（#2899 复审：改前每次触发都在建管线的线程上拷满 64 MiB）。
+//   期望（不跑被测实现即可定）：第一批管线触发一次局中保存（部分快照，存成功 ≥ 1）；再建新管线、驱动报的大小钉住不变 →
+//   局中触发照样查大小（≥ 1 次，证明确实触发了、不是没走到），带数据指针的取数 0 次。负对照：去掉跳过那行，取数 ≥ 1
+static void cache_partial_midrun_skip(const char *sdir) {
+    const size_t max = 64u << 20;
+    char root[] = "/tmp/s2a-cache-partial-skip.XXXXXX";
+    if (!mkdtemp(root)) { CHECK(0, "partial skip: mkdtemp"); return; }
+    g_plc_extra = max + 64;
+    atomic_store(&g_plc_fixed_size, max + 64 + 4096);
+    CHECK(c89_open(root, 1, 0, 0), "partial skip: backend open");
+    struct c89_st base = c89_stats();
+    c88_make_pipes(sdir);
+    struct c89_st saved = c89_wait_done(&base, 1, 4000);
+    CHECK(saved.ok >= base.ok + 1, "partial skip: first midrun partial save (ok +%llu)", (unsigned long long)(saved.ok - base.ok));
+    c89_sleep_ms(50);
+    atomic_store(&g_plc_size_queries, 0);
+    atomic_store(&g_plc_data_gets, 0);
+    c89_more_pipes(sdir, 4);
+    c89_sleep_ms(50);
+    unsigned queries = atomic_load(&g_plc_size_queries), gets = atomic_load(&g_plc_data_gets);
+    CHECK(queries >= 1, "partial skip: midrun must still be triggered (size queries %u)", queries);
+    CHECK(gets == 0, "partial skip: unchanged required size must not fetch data (data gets %u)", gets);
+    nvn_gpu_err e;
+    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "partial skip: close: %s", e.why);
+    atomic_store(&g_plc_fixed_size, 0);
+    g_plc_extra = 0;
+    c89_rm_tree(root);
+    printf("partial skip: size queries %u, data gets %u\n", queries, gets);
+}
+
+static void cache_bounded_test(const char *sdir) {
+    const size_t max = 64u << 20;
+    // The first query in the growth arm fits; the fill races a larger snapshot.
+    const size_t racing_capacity = 96 + 96 / 4 + 4096;
+    for (unsigned arm = 0; arm < 4; ++arm) {
+        char root[] = "/tmp/s2a-cache-bounded.XXXXXX";
+        if (!mkdtemp(root)) { CHECK(0, "bounded cache: mkdtemp"); return; }
+        g_plc_extra = C89_X1;
+        if (arm >= 2) CHECK(c89_seed(sdir, root), "bounded cache: complete seed");
+        const struct c89_dir before = c89_scan(root);
+        char temp[600];
+        snprintf(temp, sizeof temp, "%s/%s.tmp.%ld", root, before.name, (long)getpid());
+        if (arm == 3) CHECK(!mkdir(temp, 0700), "bounded cache: block atomic write");
+        CHECK(c89_open(root, 1000000, 3600000, 3600000), "bounded cache: backend open");
+        c88_make_pipes(sdir);
+        g_plc_extra = arm == 1 ? 8192 : max + 64;
+        if (arm == 1) atomic_store(&g_plc_first_size, 96);
+        if (arm == 2) atomic_store(&g_plc_return_limit, 48);
+        g_cache_final_complete = g_cache_final_partial = 0;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        nvn_gpu_vk_pipe_cache_flush((uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec + UINT64_C(8000000000));
+        const struct c89_dir after = c89_scan(root);
+        CHECK(g_cache_final_complete == 0, "bounded cache: partial cannot claim a completed generation (arm %u)", arm);
+        if (arm < 2) {
+            const size_t expected = arm == 0 ? max : racing_capacity;
+            const int saved = after.nreg == 1 && after.nother == 0 && after.size == (long)(C89_HDR + expected);
+            CHECK(saved, "bounded cache: partial blob must be persisted (arm %u expected=%zu actual_file=%ld)", arm, expected, after.size);
+            CHECK(g_cache_final_partial == 1, "bounded cache: partial final marker missing (arm %u)", arm);
+            if (saved) {
+                char bytes[32];
+                snprintf(bytes, sizeof bytes, "%zu", expected);
+                char *args[] = {(char *)"t_backend_vk", (char *)sdir, (char *)"--cache-bounded-restore", root, bytes, NULL};
+                pid_t pid;
+                int spawned = posix_spawn(&pid, "/proc/self/exe", NULL, NULL, args, environ) == 0;
+                CHECK(spawned && c89_reap(pid) == 0, "bounded cache: separate process did not restore partial blob (arm %u)", arm);
+            }
+        } else {
+            CHECK(c89_same_file(&before, &after), "bounded cache: protected complete blob changed (arm %u)", arm);
+        }
+        nvn_gpu_err e;
+        CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "bounded cache: close: %s", e.why);
+        atomic_store(&g_plc_return_limit, 0);
+        atomic_store(&g_plc_first_size, 0);
+        g_plc_extra = 0;
+        if (arm == 3) CHECK(!rmdir(temp), "bounded cache: remove blocking directory");
+        c89_rm_tree(root);
+    }
+    printf("bounded cache: capture 4 cases, failures=%d\n", g_fail);
+}
+
 #endif
 
 static void c89_midrun_save(const char *sdir) {
@@ -11003,7 +11166,7 @@ int nvn_vk_dbg_pipe_same(const nvn_gpu_pipe_desc *a, const nvn_gpu_pipe_desc *b)
 void nvn_vk_dbg_pipe_test_mode(int m);
 static uint32_t c205_rng(uint32_t *s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }
 // C205_DESC_SIZE：nvn_gpu_pipe_desc 的大小。描述里加了字段，要同时改 same_pipe_desc、pipe_hash（backend_vulkan.c）和下面 c205_fields 的逐字段表，再改这个数
-enum { C205_NCH = 2100, C205_NST = 400, C205_N = C205_NCH + C205_NST, C205_NG = 700, C205_DESC_SIZE = 2368 };
+enum { C205_NCH = 2100, C205_NST = 400, C205_N = C205_NCH + C205_NST, C205_NG = 700, C205_DESC_SIZE = 2432 };   // #2937 属性槽 16→32：attr 多 64 字节；same_pipe_desc 按 sizeof 整块比、逐字节表按 sizeof 取，新槽已覆盖
 // 第 i 条：前 C205_NCH 条只差颜色写掩码，后 C205_NST 条只差顶点流步长（改动前的散列没算顶点流：这 400 条全落进一个桶）
 static void c205_desc(const nvn_gpu_pipe_desc *base, int i, nvn_gpu_pipe_desc *o) {
     memcpy(o, base, sizeof *o);
@@ -12225,14 +12388,24 @@ int main(int argc, char **argv) {
     if (argc > 5 && !strcmp(argv[2], "--c89-child")) return c89_child_main(argv);   // C89 里被 SIGKILL 的那一局：由 c89_midrun_save 起
     printf("device: %s (%s)\n", g_dev.properties.deviceName, g_dev.driver_name);
 #ifdef S2A_PIPE_CACHE_TAIL_TEST
+    if (argc == 5 && !strcmp(argv[2], "--cache-bounded-restore")) {
+        int rc = cache_bounded_restore(argv[3], strtoull(argv[4], NULL, 10));
+        s2a_vk_device_destroy(&g_dev, 1);
+        return rc;
+    }
     if (argc > 2 && !strcmp(argv[2], "--pipe-cache-tail")) {
         g_desc.host_device = &g_dev;
         g_desc.app_label = "pipe-cache-tail-test";
-        c89_midrun_save(argv[1]);
-        c907_retained_flush(argv[1]);
-        c907_retained_tail(argv[1]);
-        c907_midrun_no_amplify(argv[1]);
-        c907_expired_deadline_dispatches(argv[1]);
+        // S2A_TEST_BOUNDED_CACHE_ONLY：只在本地手跑时设，跳过前面五项、只跑有界缓存两项，改有界缓存时省时间；脚本与门禁都不设
+        if (!getenv("S2A_TEST_BOUNDED_CACHE_ONLY")) {
+            c89_midrun_save(argv[1]);
+            c907_retained_flush(argv[1]);
+            c907_retained_tail(argv[1]);
+            c907_midrun_no_amplify(argv[1]);
+            c907_expired_deadline_dispatches(argv[1]);
+        }
+        cache_bounded_test(argv[1]);
+        cache_partial_midrun_skip(argv[1]);
         s2a_vk_device_destroy(&g_dev, 1);
         return g_fail ? 1 : 0;
     }
@@ -12680,7 +12853,10 @@ int main(int argc, char **argv) {
         c197_bc_upload_in_segment();
         CHECK(OK(nvn_gpu_close(5000000000ull, &e72)), "C197 close：%d %s", e72.rc.code, e72.why);
         for (int pool_on = 0; pool_on <= 1; pool_on++) {
-            if (!(pool_on ? open_backend() : open_backend_without_tex_upload_pool())) return 1;
+            g_stg_pretouch_off = 1;
+            const int opened = pool_on ? open_backend() : open_backend_without_tex_upload_pool();
+            g_stg_pretouch_off = 0;
+            if (!opened) return 1;
             c198_bc_bulk_upload(pool_on);
             CHECK(OK(nvn_gpu_close(5000000000ull, &e72)), "C198 close：%d %s", e72.rc.code, e72.why);
         }
@@ -12956,6 +13132,8 @@ int main(int argc, char **argv) {
     c907_retained_tail(argv[1]);
     c907_midrun_no_amplify(argv[1]);
     c907_expired_deadline_dispatches(argv[1]);
+    cache_bounded_test(argv[1]);
+    cache_partial_midrun_skip(argv[1]);
 #endif
 #ifdef S2A_LAND_READBACK_TEST
     test_land_readback(0);

@@ -352,8 +352,8 @@
 "error.space.left" = "Il reste %@ sur l'iPhone. ";
 "img.importFolder" = "Import Here";
 "img.scanFailed.title" = "Impossible d'importer le fichier du jeu";
-"img.noShaders.title" = "Ce fichier de jeu est incomplet";
-"img.noShaders.body" = "« %@ » est incomplet. Placez aussi ici le .s2arm de ce jeu, depuis le dossier « S2Arm Game Packs » de votre ordinateur (il contient les shaders du jeu), ou connectez votre téléphone, cliquez sur « Exporter… » pour ce jeu dans S2Arm sur votre ordinateur, cochez ce téléphone et lancez.";
+"img.noShaders.title" = "Il manque les shaders à ce fichier de jeu";
+"img.noShaders.body" = "Il manque les shaders à « %@ » (il a peut-être été transmis ou réduit). Le jeu fonctionne, mais il saccadera. Réexportez ce jeu avec le lanceur S2Arm de votre ordinateur et placez ici ensemble le nouveau .s2arm et le nouveau .img.";
 "img.pairMismatch.title" = "Le .s2arm et le .img viennent d’exports différents";
 "img.pairMismatch.body" = "« %@ » n’a pas été exporté avec l’autre fichier de ce jeu (le .s2arm et le .img doivent former une paire issue du même export) : le jeu risque de ne pas démarrer ou de planter. Il a quand même été importé ; en cas de problème, remettez ensemble le .s2arm et le .img de ce jeu depuis le dossier « S2Arm Game Packs » de votre ordinateur.";
 "img.updateSkipped.title" = "Mise à jour des shaders ignorée";
@@ -686,9 +686,10 @@
 "cert.source.p12" = ".p12 importé";
 "cert.source.pc" = "Depuis votre ordinateur";
 "addrshort.title" = "Le système de cet appareil ne peut pas donner aux apps assez de plage d'adresses pour ce jeu";
-"addrshort.body" = "Ce jeu a besoin au démarrage d'une grande plage d'adresses continue, et le système de cet appareil ne peut pas en donner assez aux apps (cela n'a rien à voir avec le stockage ; libérer de l'espace n'aidera pas) : il peut être très lent ou rester bloqué au début. Vous pouvez toucher « Lancer quand même » pour essayer ; pour jouer normalement, utilisez un iPhone ou un iPad avec plus de mémoire (ils donnent aux apps une plage d'adresses plus grande) ou attendez une version ultérieure.";
-"addrshort.body.tv" = "Ce jeu a besoin au démarrage d'une grande plage d'adresses continue, et le système de cet appareil ne peut pas en donner assez aux apps (cela n'a rien à voir avec le stockage ; libérer de l'espace n'aidera pas) : il peut être très lent ou rester bloqué au début. Vous pouvez sélectionner « Lancer quand même » pour essayer ; pour jouer normalement, utilisez un appareil avec plus de mémoire (son système donne aux apps une plage d'adresses plus grande) ou attendez une version ultérieure.";
-"host.startAnyway" = "Lancer quand même";
+"addrshort.body" = "Ce jeu a besoin au démarrage d'une grande plage d'adresses continue, et le système de cet appareil ne peut pas en donner assez aux apps (cela n'a rien à voir avec le stockage ; libérer de l'espace n'aidera pas) : il peut être très lent ou rester bloqué au début. Vous pouvez toucher « Essayer quand même » pour essayer ; pour jouer normalement, utilisez un iPhone ou un iPad avec plus de mémoire (ils donnent aux apps une plage d'adresses plus grande) ou attendez une version ultérieure.";
+"addrshort.body.tv" = "Ce jeu a besoin au démarrage d'une grande plage d'adresses continue, et le système de cet appareil ne peut pas en donner assez aux apps (cela n'a rien à voir avec le stockage ; libérer de l'espace n'aidera pas) : il peut être très lent ou rester bloqué au début. Vous pouvez sélectionner « Essayer quand même » pour essayer ; pour jouer normalement, utilisez un appareil avec plus de mémoire (son système donne aux apps une plage d'adresses plus grande) ou attendez une version ultérieure.";
+"host.tryAnyway" = "Essayer quand même";
+"host.back" = "Retour";
 /* iPad 外接键盘改键页（ios/keyboard_settings.m，#1869）：除菜单项 / 标题 / 说明外，文案同 Mac 启动器（launchers/shared input.*） */
 "kbd.menu" = "Clavier et souris…";
 "kbd.title" = "Clavier et souris";

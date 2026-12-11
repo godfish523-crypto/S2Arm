@@ -503,10 +503,14 @@ class FlowTests(unittest.TestCase):
             self.c.r.pop("quick", None)
             r = target.probe(self.c)
         self.assertEqual((r["connected"], r["connectedError"]), ([], "读取设备列表超时：解锁手机，重新插一次数据线再试。"))
+        # 每次读不到记一行进 logs/device-probe.log（诊断包整目录收）：退出码、原因都在（#2715 下次玩家传诊断直接看）
+        lines = (self.c.logs / target.PROBE_LOG).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1); self.assertIn("\t读不到\trc=timeout\t", lines[0]); self.assertIn("读取设备列表超时", lines[0])
         with um.patch.object(target, "device_list", return_value=([self._dev()], "", 0, "")), um.patch.object(target, "gpu_arch", return_value="g"), \
              um.patch.object(target, "models", return_value=[]), um.patch.object(target, "os_choices", return_value=[]):
             r = target.probe(self.c)
         self.assertEqual(([d["id"] for d in r["connected"]], r["connectedError"]), (["测试设备2"], ""))
+        self.assertEqual(len((self.c.logs / target.PROBE_LOG).read_text(encoding="utf-8").splitlines()), 1)   # 读到了不记
 
     def test_readiness_steps_in_order(self):
         gid = "0100535012974000"; self.c.r.update(gameId=gid)   # 没出 iPhone 包
@@ -1511,6 +1515,42 @@ class AssembleTests(unittest.TestCase):
         runs = []
         self._assemble(self.A, others=(self.B,), runs=runs)
         _, cmd = self._games_arg(runs)
+        self.assertEqual([cmd[i + 1] for i, x in enumerate(cmd) if x == "--banner"], [f"{self.A}={banner}"])
+
+    def test_assemble_asks_library_for_late_banner(self):
+        """#2913 同款缺口（iPhone）：导入后马上出包，横图还在后台抓。组装前向游戏库要这款的横图（library.banner_for_export：
+        缺了先等 / 补抓），桩里这时才把横图写进文件夹（= 后台那一轮刚抓完）。期望（手写）：只问这款 A 一次；组装命令带 --banner A=那份"""
+        import layout, library
+        self._library((self.A, "甲"), (self.B, "乙"))
+        ios_fixture(self.c, self.A); ios_fixture(self.c, self.B)
+        banner = layout.path(self.c, self.A, "banner.jpg", create=False)
+        asked = []
+        def late(c_, gid):
+            asked.append(gid); banner.write_bytes(b"BANNER"); return banner
+        runs = []
+        with um.patch.object(library, "banner_for_export", late):
+            self._assemble(self.A, others=(self.B,), runs=runs)
+        _, cmd = self._games_arg(runs)
+        self.assertEqual(asked, [self.A])
+        self.assertEqual([cmd[i + 1] for i, x in enumerate(cmd) if x == "--banner"], [f"{self.A}={banner}"])
+
+    def test_tv_assemble_asks_library_for_late_banner(self):
+        """同上，Apple TV 容器（tvos.assemble）：组装前向游戏库要这款的横图，桩里这时才写进文件夹。
+        期望（手写）：只问这款 A 一次；组装命令带 --banner A=那份（组装命令截下后停住，不跑真组装）"""
+        import layout, library, tvos, ipa as packer
+        self._library((self.A, "甲")); ios_fixture(self.c, self.A)
+        banner = layout.path(self.c, self.A, "banner.jpg", create=False)
+        asked, seen = [], []
+        def late(c_, gid):
+            asked.append(gid); banner.write_bytes(b"BANNER"); return banner
+        def run(cmd, *a, **k):
+            seen.append([str(x) for x in cmd]); raise Failure("截下组装命令", code="test_stop")
+        with um.patch.object(library, "banner_for_export", late), um.patch.object(tvos, "usable_kit", return_value=self.root / "kit"), \
+             um.patch.object(packer, "container_custom", return_value={}), um.patch.object(self.c, "run", run):
+            with self.assertRaises(Failure) as e:
+                tvos.assemble(self.c, self.A, (), self.root / "shell", "SID1")
+        self.assertEqual((e.exception.code, asked), ("test_stop", [self.A]))
+        cmd = seen[0]
         self.assertEqual([cmd[i + 1] for i, x in enumerate(cmd) if x == "--banner"], [f"{self.A}={banner}"])
 
     def test_assemble_carries_phone_games_of_same_shell(self):

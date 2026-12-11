@@ -98,11 +98,26 @@ pe=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import base_pipeli
 print(" ".join(str(b.pull_entry(p)) for p in ({"entry": "main0_d", "depth": "runtime", "slot": 16}, {"entry": "main0", "entry_z": "main0_z", "slot": 16}, {"entry": "main0", "slot": 16},
       {"entry": "main0_d", "slot": 16}, {"entry": "main0_d", "depth": "runtime", "slot": 17}, {"entry": "main0", "depth": "runtime", "slot": 16}, None)))' "$H/graphics/tools/direct")
 ck "⓪ pull_entry：新包 main0_d、旧包 main0 两种写法、缺 depth / 槽 17 / main0 带 depth / 没有 pull 不出（实：${pe}）" '[ "$pe" = "main0_d main0 main0 None None None None" ]'
+# ⓪b 覆盖对不出（12-10：单阶段程序的顶点着色器在配对表里配的是覆盖片元，给翻译器 vs_pad 用，设备按真实片元取随包归档、查不中）：
+#   shader_map.tsv：顶点 U 来源「…#UE5」（单阶段）、顶点 A 来源「…#BNSH@0x10」；配对表 U×P、U×Q、A×P → 只出 A×P，读数记覆盖对 2；三处 SINGLE_STAGE 标记一致
+mkdir -p "$T/cov"; U=00000000000000AA
+printf 'vs_game.bin\t0\tvertex\t%s\t/a.ushaderbytecode#UE5\nvs_game.bin\t1\tvertex\t%s\t/b.bfsha#BNSH@0x10\n' $U $A > "$T/cov/shader_map.tsv"
+printf '%s\t%s\n%s\t%s\n%s\t%s\n' $U $P $U $Q $A $P > "$T/cov/shader_pairs.tsv"
+cv=$(python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import base_pipelines as b
+p, s = b.read_pairs(Path(sys.argv[2])); print(p == [(sys.argv[3], sys.argv[4])], s)' "$H/graphics/tools/direct" "$T/cov" $A $P)
+ck "⓪b 单阶段顶点的覆盖对不出、真实对照出、读数记覆盖对 2（实：${cv}）" '[ "$cv" = "True {'"'"'只在配对表'"'"': 1, '"'"'只在种子'"'"': 0, '"'"'两边都有'"'"': 0, '"'"'覆盖对（单阶段程序，不出）'"'"': 2}" ]'
+ss=$(python3 -c 'import re, sys, ast
+py = ast.literal_eval(re.search(r"^SINGLE_STAGE = (\(.*?\))", open(sys.argv[1], encoding="utf-8").read(), re.M).group(1))
+bp = ast.literal_eval(re.search(r"^SINGLE_STAGE = (\(.*?\))", open(sys.argv[2], encoding="utf-8").read(), re.M).group(1))
+cs = tuple(re.findall(r"\"([^\"]+)\"", re.search(r"SINGLE_STAGE = \{([^}]*)\}", open(sys.argv[3], encoding="utf-8").read()).group(1)))
+print(py == bp == cs, len(py))' "$H/translator/shader_split.py" "$H/graphics/tools/direct/base_pipelines.py" "$H/pack/onphone/native_extract/split/Readers2.cs")
+ck "⓪b 三处单阶段标记一致（shader_split.py / base_pipelines.py / Readers2.cs，实：${ss}）" '[ "$ss" = "True 7" ]'
 # ① ①b ②
-o=$(BP "$T/o1" --os "$MAJ" --arch "$ARCH" --cache "$T/cache" -j 2 2>&1); r=$?
+o=$(BP "$T/o1" --os "$MAJ" --arch "$ARCH" --cache "$T/cache" -j 2 --count "$T/o1.count" 2>&1); r=$?
 ck "① 退出 0、恰好 A×P / B×Q / A×Q / B×P 4 个设备名 + 预热对两份、没有 .lzfse（实：$(ls "$T/o1" 2> /dev/null | tr '\n' ' ')）" '[ $r = 0 ] && [ "$(ls "$T/o1" | sort)" = "$(want)" ]'
 ck "① 读数：7 对（只在配对表 1、只在种子 5、两边都有 1）、跳过 3、出 4 对、原样不压（$(tail -1 <<< "$o" | cut -c1-200)）" \
    '[[ "$(tail -1 <<< "$o")" == *"着色器对 7 对（只在配对表 1、只在种子 5、两边都有 1；跳过：顶点没有拉取库 1、写层号 1、片元不在库里 1），出 4 对"* ]] && [[ "$(tail -1 <<< "$o")" == *"原样不压"* ]]'
+ck "①c --count 往输出目录外的文件追加「目录名 \\t 出 \\t 共」= o1 4 4（出 4 对、共 = 要编的 4 对：读数里跳过的 3 对不出也不算缺；实：$(tr '\t' ' ' < "$T/o1.count" 2> /dev/null)）" '[ "$(cat "$T/o1.count")" = "$(printf "o1\t4\t4")" ]'
 ck "①b A×P 的归档只带本对函数：有 s<P>_main0，没有 s<Q>_main0 / s<R>_main0 / main0_z；读数「按整段库带函数 0 次」" \
    'grep -aq "s${P}_main0" "$T/o1/$FAP" && ! grep -aq "s${Q}_main0" "$T/o1/$FAP" && ! grep -aq "s${R}_main0" "$T/o1/$FAP" && ! grep -aq "main0_z" "$T/o1/$FAP" && [[ "$(tail -1 <<< "$o")" == *"按整段库带函数 0 次"* ]]'
 ck "② A×P：命中、能特化（$(probe "$T/o1/$FAP" A main0_d $P)）" '[ "$(probe "$T/o1/$FAP" A main0_d $P)" = "hit=1 spec=1" ]'

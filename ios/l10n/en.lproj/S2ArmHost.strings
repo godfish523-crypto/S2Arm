@@ -357,8 +357,8 @@
 "error.space.left" = "The iPhone has %@ left. ";
 "img.importFolder" = "Import Here";
 "img.scanFailed.title" = "Couldn't import the game file";
-"img.noShaders.title" = "This game file is incomplete";
-"img.noShaders.body" = "“%@” is incomplete. Put this game’s .s2arm from the “S2Arm Game Packs” folder on your computer in here too (it carries the game’s shaders), or connect your phone, click “Export…” for this game in S2Arm on your computer, tick this phone and start.";
+"img.noShaders.title" = "This game file is missing shaders";
+"img.noShaders.body" = "“%@” is missing shaders (it may have been passed along or trimmed). The game still runs, but it will stutter. Re-export this game with the S2Arm launcher on your computer and put the new .s2arm and .img in here together.";
 "img.pairMismatch.title" = "The .s2arm and .img are from different exports";
 "img.pairMismatch.body" = "\"%@\" was not exported together with this game's other file (the .s2arm and .img must be a pair from the same export), so the game may not start or may crash. It was imported anyway; if you run into problems, put this game's .s2arm and .img from the “S2Arm Game Packs” folder on your computer back in together.";
 "img.updateSkipped.title" = "Shader update skipped";
@@ -692,9 +692,10 @@
 "cert.source.p12" = "Imported .p12";
 "cert.source.pc" = "From your computer";
 "addrshort.title" = "The system on this device can't give apps enough address range for this game";
-"addrshort.body" = "This game needs one large continuous address range at startup, and the system on this device can't give apps enough (this has nothing to do with storage space; freeing up storage won't help): it may run very slowly or stay stuck at the start. You can tap \"Start Anyway\" to try; to play normally, use an iPhone or iPad with more memory (their systems can give apps a larger address range), or wait for a later version.";
-"addrshort.body.tv" = "This game needs one large continuous address range at startup, and the system on this device can't give apps enough (this has nothing to do with storage space; freeing up storage won't help): it may run very slowly or stay stuck at the start. You can select \"Start Anyway\" to try; to play normally, use a device with more memory (its system can give apps a larger address range), or wait for a later version.";
-"host.startAnyway" = "Start Anyway";
+"addrshort.body" = "This game needs one large continuous address range at startup, and the system on this device can't give apps enough (this has nothing to do with storage space; freeing up storage won't help): it may run very slowly or stay stuck at the start. You can tap \"Try Anyway\" to try; to play normally, use an iPhone or iPad with more memory (their systems can give apps a larger address range), or wait for a later version.";
+"addrshort.body.tv" = "This game needs one large continuous address range at startup, and the system on this device can't give apps enough (this has nothing to do with storage space; freeing up storage won't help): it may run very slowly or stay stuck at the start. You can select \"Try Anyway\" to try; to play normally, use a device with more memory (its system can give apps a larger address range), or wait for a later version.";
+"host.tryAnyway" = "Try Anyway";
+"host.back" = "Back";
 /* iPad 外接键盘改键页（ios/keyboard_settings.m，#1869）：除菜单项 / 标题 / 说明外，文案同 Mac 启动器（launchers/shared input.*） */
 "kbd.menu" = "Keyboard & Mouse…";
 "kbd.title" = "Keyboard & Mouse";

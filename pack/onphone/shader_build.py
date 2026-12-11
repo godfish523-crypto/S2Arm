@@ -347,12 +347,26 @@ def build_lib(root, out, runner, log_path):
     return direct_lib.main([str(root), str(out)])
 
 
+def need_gpu(on):
+    """声明接下来这一步要不要 GPU（宿主 ios/onphone_pack.m s2a_onphone_pack_py_gpu）；要时随即过一次检查点（inproc.CHECK：在后台就停着等回前台，取消抛异常）。
+    Mac / 旧宿主没有这个入口：空操作"""
+    try:
+        fn = ctypes.CDLL(None).s2a_onphone_pack_py_gpu
+    except AttributeError:
+        return
+    fn.argtypes = [ctypes.c_int]
+    fn(1 if on else 0)
+    chk = getattr(sys.modules.get("inproc"), "CHECK", None)
+    if on and chk:
+        chk()
+
+
 # ---- 预编：基础管线 + 首查预热对 ----
 def build_pipelines(out, osv, shader, log_path, capture_dir):
     direct = Path(out)
     pdir = direct / f"pipelines.ios{osv}"
     pdir.mkdir(parents=True, exist_ok=True)
-    jobs = []
+    jobs, src = [], {}
     try:   # 空直连库（D 失效兜底）那份容器是最小形态，读法对不上：照旧出预热对，逐对基础管线跳过
         lib = bp.container(direct)
         pairs, src = bp.read_pairs(direct)
@@ -369,7 +383,7 @@ def build_pipelines(out, osv, shader, log_path, capture_dir):
         if loc not in sha:
             sha[loc] = hashlib.sha256(lib.read(int(k, 16), kind)).hexdigest()
         return sha[loc]
-    rows = sorted(((seg(f, bp.K_B), seg(v, bp.K_BP), v, f, entry, fname) for v, f, entry, fname in jobs), key=lambda r: r[0])   # 按片元库段排：同一段源码连着编，Metal 侧只编一次
+    rows = sorted(((seg(f, bp.K_B), seg(v, bp.K_BP), v, f, entry, fname) for v, f, entry, fname in jobs), key=lambda r: (r[0], r[1]))   # 片元库段在外、段内按顶点库段：片元单槽每段编一次，顶点 LRU 连着命中（ios/onphone_pack_shader.m 顶点库缓存注释）
     # 逐对基础管线不在出包里编：清单 + 要用的 MSL 源码写进 <pdir>/.bg/，随资源包装进游戏库，
     #   装完由 App 后台逐对编（ios/onphone_pack_shader.m s2a_onphone_pipelines_bg_run：已有输出跳过、可续，种子里的对先编）。
     #   缺源码的对不进清单，计数报出（设备照旧首遇后台现建）
@@ -397,11 +411,15 @@ def build_pipelines(out, osv, shader, log_path, capture_dir):
         shutil.rmtree(bg, ignore_errors=True)
     src_mb = sum(f.stat().st_size for f in (bg / "src").glob("*.metal")) / 1048576 if plan else 0
     # 首查预热对（设备开局把它付掉）
-    wrc, werr = shader.warm(str(pdir))
+    need_gpu(True)   # 首查预热要建管线：iPhone 后台不能往 GPU 交活，宿主在后台就停在检查点等回前台（段 7 其余部分后台照跑）
+    try:
+        wrc, werr = shader.warm(str(pdir))
+    finally:
+        need_gpu(False)
     if wrc != 0:
         say(f"🟡 首查预热对没出成：{werr[:200]}")
     say(f"基础管线装完后台编：清单 {len(plan)}/{len(jobs)} 对（缺源码 {lack_n}），源码 {src_mb:.1f} MB → {pdir.name}/.bg；首查预热对 {'1 份' if wrc == 0 else '没出'}")
-    return len(plan), len(jobs)
+    return len(plan), len(jobs), src
 
 
 def phone_dsx():
@@ -548,11 +566,11 @@ def main(argv):
     if rc != 0:
         say(f"🔴 出库失败，退出码 {rc}")
         return rc
-    base_ok, base_n, why0 = 0, 0, ""
+    base_ok, base_n, why0, src = 0, 0, "", {}
     if shader is not None and not a.no_pipelines:
         sub("基础管线归档", 0.99, 1.0)   # 段内最后 1%：出库那 99% 由宿主按各计数器的时间占比折（ios/onphone_verdict.m s2a_opp_s7_frac）
         osv = a.osv if a.osv else _osv()
-        base_ok, base_n = build_pipelines(a.out, osv, shader, log_path, cap)   # base_ok = 进装完后台编清单的对数
+        base_ok, base_n, src = build_pipelines(a.out, osv, shader, log_path, cap)   # base_ok = 进装完后台编清单的对数；src：对的来源计数（含跳过的覆盖对）
         if not base_n:
             why0 = "库容器里没有可出的基础管线着色器对（见 shader_build.log「基础管线」行）"
         elif not base_ok:
@@ -561,7 +579,8 @@ def main(argv):
             shutil.rmtree(cap, ignore_errors=True)   # 源码存件是这一段的临时品
     else:
         why0 = "本进程里没有 Metal 侧实现，管线段不出" if shader is None else "调用方给了 --no-pipelines"
-    stats.write_text(json.dumps({"base_ok": base_ok, "base_n": base_n, "dsx": runner.dsx_hit, "why0": why0}, ensure_ascii=False), encoding="utf-8")
+    stats.write_text(json.dumps({"base_ok": base_ok, "base_n": base_n, "dsx": runner.dsx_hit, "why0": why0,
+                                 "cover": src.get("覆盖对（单阶段程序，不出）", 0), "seed": src.get("只在种子", 0) + src.get("两边都有", 0)}, ensure_ascii=False), encoding="utf-8")
     say(f"完成，用时 {time.monotonic() - T0:.1f} 秒")
     return 0
 

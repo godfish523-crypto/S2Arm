@@ -776,6 +776,7 @@ def cpso(run, dlib, jobs, tid, plat='ios'):
     Mac 包（plat='macos'，Linux / Windows 出给 Mac）：出包机看不到那台 Mac，作业层没给目标就出表里全部 macOS「架构 × 大版本」（S2A_PSO_ARCHS_ALL=1，
     宁多不缺），Mac 宿主按本机大版本取 pipelines.macos<大版本>（graphics/nvn/gfx/nvn/pso_archive.h par_bundle_dir）。
     原先 Windows 一键出包没有这一段，Windows 出的包一份随包管线都没有、首遇全靠设备现编（12-02 根因②）；Linux 出包 12-08 前同样没有。出不了照常出包：打黄、记事件，作业层完成页明说没带上"""
+    cnt = run.out / 'cpso.count'; cnt.unlink(missing_ok=True)   # 各大版本基础管线「出 \t 共」（base_pipelines.py --count）：组工作根时拷成 .stage_direct_cpso.count，完成页读
     if not dlib or not Path(dlib).is_dir():
         return
     penv = dict(os.environ, PYTHONUTF8='1')
@@ -803,15 +804,22 @@ def cpso(run, dlib, jobs, tid, plat='ios'):
         arg = ['--plat', plat, '--os', str(osv)] + [x for a in archs for x in ('--arch', a)] + ['--cache', mixed(cache), '-j', str(jobs)]
         try:
             for tool in ('cs_pipelines', 'base_pipelines'):
-                run.step(f'随包管线 {name} {osv}（{tool}）', lambda: run.sh([PY, '-X', 'utf8', mixed(R / f'graphics/tools/direct/{tool}.py'), mixed(dlib), mixed(out)] + arg,
+                run.step(f'随包管线 {name} {osv}（{tool}）', lambda: run.sh([PY, '-X', 'utf8', mixed(R / f'graphics/tools/direct/{tool}.py'), mixed(dlib), mixed(out)] + arg
+                                                                   + (['--count', mixed(cnt)] if tool == 'base_pipelines' else []),
                                                                    f'{tool}_{plat}{osv}.log', env=env, ok=(0, 3)))
         except Fail as e:
             run.say(f'【黄】随包管线 {name} {osv} 这次没出：{e}')
         n = sum(1 for f in out.glob('p*.mtl4archive*')) if out.is_dir() else 0
-        if n: got.append(f'{name} {osv} × {" ".join(archs)}：{n} 对')
+        if n: got.append(f'{name} {osv} × {" ".join(archs)}：{n} 对' + ''.join(f'（基础管线 {r[1]} / {r[2]} 对）' for r in rows_of(cnt) if r[0] == out.name))
         else: rmtree_loud(out, strict=False); miss.append(osv)
     if miss: run.ev('cpso_skipped', reason='tool', os=miss); run.say(f'【黄】随包管线 {name} {"、".join(map(str, miss))} 没出（这台的 Metal 开发工具出不了），这些系统版本的设备首次遇到的画面现编')
     if got: run.say('🟢 随包管线：' + '；'.join(got))
+
+
+def rows_of(p):
+    """base_pipelines.py --count 写的「目录名 \t 出 \t 共」逐行 → [[目录名, 出, 共]]；没有 → []"""
+    try: return [l.split('\t') for l in Path(p).read_text(encoding='utf-8').splitlines() if l.count('\t') >= 2]
+    except OSError: return []
 
 
 def rmtree_loud(p, strict=True):
@@ -866,7 +874,13 @@ def product(run, cur, dlib, w=None):
     for e in os.listdir(cur):
         s = cur / e
         if e in ('pkg', 'shaders'): continue
-        junction(w / e, os.path.realpath(s)) if s.is_dir() else shutil.copy2(s, w / e)
+        if s.is_dir(): junction(w / e, os.path.realpath(s))
+        elif e == 'romfs.std':
+            # RomFS 镜像（几到几十 GB、不可变）：克隆 / 硬链接，不实拷（12-10 Linux 一款写满盘）。用到才导入 pack.orch.roots：它要 graphics/ 下的 romfs_list，
+            #   本模块还被 pack/jobs/winenv.py 拿来取 Metal 工具路径（metal_exe 等），Windows 原生单测的源只同步 pack / tools 等几个目录（12-11 合入后步红）
+            from pack.orch import roots as orch_roots
+            orch_roots.copy_file(os.path.realpath(s), w / e, link_ok=True)   # RomFS 镜像（几到几十 GB、不可变）：克隆 / 硬链接，不实拷（12-10 Linux 一款写满盘）
+        else: shutil.copy2(s, w / e)
     (w / 'shaders').mkdir()
     if dlib: junction(w / 'shaders' / 'direct', dlib)
     return w
@@ -994,7 +1008,7 @@ def refresh_stage(run, game, name):
 def android_chain(run, game, cur, jobs, tid):
     """安卓 direct 链（配置推导 → 抽取 → 直连库，出离线 Vulkan 库 shaders/direct/b-<链>-vk/）：按唯一的阶段清单逐段跑，同 Mac pack/refresh.sh 安卓段——
     标 windows=direct_lib 的几段由 direct()（同 iOS，调 graphics/tools/direct/direct_lib.py，目标 android）一次做完，其余经 pack.orch.refresh 单跑；
-    跑不跑问同一个开关（package.py direct_enabled）；黄口径的一段失败打黄、后面不跑、照常出包（手机首遇现编）。
+    跑不跑问同一个开关（package.py direct_enabled）；三段在 target.json 里都是红口径（12-10），一段失败即停出包；Vulkan / OpenGL 款各段正常退 0、不出库。
     （11-19 起 Windows 安卓段一直没接这条链，Windows 出的安卓包从来不带直连库，12-04 补上）→ (现行根, 库目录或 None)"""
     pkg = android_package()
     chain = [r for r in pkg.refresh_plan('windows') if r['chain']]
@@ -1050,6 +1064,10 @@ def share_walk_dir(out):
     os.environ.setdefault('S2A_ROMFS_WALK', str(Path(out).resolve() / '.romfs-walk'))
 
 
+# POSIX：Python multiprocessing 的套接字落在 <TMPDIR>/pymp-<8 位>/sock-<12 位>（多 32 字），整条要短于 sun_path（Linux 108、macOS 104，含结尾 0）。
+#   CPython 3.14 太长时本应退回 /tmp，但它按 sock-<8 位> 算、少算 4 字：TMPDIR 76–79 字时 Linux 起进程池（forkserver）bind 报 AF_UNIX path too long
+#   （12-10 Linux 出包安卓直连抽取 0/127 失败，TMPDIR 正好 79 字）。不依赖解释器修没修：超了就给 TMPDIR 一个短入口
+SUN_PATH_RESERVED, SUN_PATH_MAX = 32, (108 if sys.platform.startswith('linux') else 104)
 TEMP_MAX = 200   # TMP / TEMP 的上限：超过 MAX_PATH 时 CreateProcess 的兼容性查询（BasepQueryAppCompat）在 GetTempPath 上无限循环，子进程永远起不来
 
 
@@ -1095,6 +1113,22 @@ def _work_temp_root(out):
     return ntpath.abspath(path)
 
 
+def posix_short_temp(t):
+    """POSIX 临时目录短入口：/tmp/s2a-t<路径哈希 12 位> 软链到 t（文件照旧落工作盘，只有路径短）。同一路径每次同名；
+    已有同名软链指向别处（旧作业留下的）就换指向；本进程退出时拆掉（仍指向 t 才拆，只删软链本身）；/tmp 下建不了入口 → 退回系统临时目录（打一行黄）"""
+    import atexit, hashlib
+    s = Path('/tmp') / ('s2a-t' + hashlib.sha1(str(t).encode()).hexdigest()[:12])
+    try:
+        if not (s.is_symlink() and os.readlink(s) == str(t)):
+            if s.is_symlink(): s.unlink()
+            os.symlink(str(t), str(s))
+        atexit.register(lambda: s.is_symlink() and os.readlink(s) == str(t) and s.unlink())
+        return s
+    except OSError as e:
+        print(f'【黄】临时目录路径太长（{len(str(t))} 字）且建不了 /tmp 短入口（{e}），临时文件用系统临时目录', file=sys.stderr)
+        return Path('/tmp')
+
+
 def work_temp(out):
     """临时文件跟工作目录走（11-06 维护者：Windows 出包机 C 盘被编库临时文件写满，时之笛出库两次失败；玩家机 C 盘常常很小）：
     本进程与全部子进程（C# 编库 Path.GetTempPath、Python tempfile、dotnet、bash）的 TMP / TEMP / TMPDIR 指到 <工作目录>/tmp，
@@ -1105,6 +1139,7 @@ def work_temp(out):
         print('【黄】工作目录路径太长且建不了短路径入口，临时文件用系统 Temp', file=sys.stderr)
         return None
     t.mkdir(parents=True, exist_ok=True)
+    if not WIN and len(str(t)) + SUN_PATH_RESERVED >= SUN_PATH_MAX: t = posix_short_temp(t)
     for k in ('TMP', 'TEMP', 'TMPDIR'): os.environ[k] = str(t)
     tempfile.tempdir = None   # tempfile 缓存过系统 Temp 的话重新按环境变量取
     return t
@@ -1169,6 +1204,7 @@ def main(argv=None):
         dlib = direct(run, cur, a.target, a.jobs, tid)
         if (WIN or LINUX) and a.target in ('ios', 'mac'): cpso(run, dlib, a.jobs, tid, 'ios' if a.target == 'ios' else 'macos')
         w = run.step('组工作根', lambda: product(run, cur, dlib))
+        if (run.out / 'cpso.count').is_file(): shutil.copy2(run.out / 'cpso.count', w / '.stage_direct_cpso.count')   # 完成页读（pack/jobs/ipa.py base_pipelines_note）
         sub_programs(run, a, x, w, src_dir)
         if a.target == 'ios':
             p, title = ipa(run, w, game, a.shell, a.bundle_id, a.suffix if a.suffix is not None else ('Win' if a.install else ''))

@@ -352,8 +352,8 @@
 "error.space.left" = "Al iPhone le quedan %@. ";
 "img.importFolder" = "Import Here";
 "img.scanFailed.title" = "No se pudo importar el archivo del juego";
-"img.noShaders.title" = "Este archivo del juego está incompleto";
-"img.noShaders.body" = "«%@» está incompleto. Pon también aquí el .s2arm de este juego de la carpeta «S2Arm Game Packs» de tu ordenador (lleva los sombreadores del juego), o conecta tu teléfono, haz clic en «Exportar…» en este juego en S2Arm en tu ordenador, marca este teléfono y empieza.";
+"img.noShaders.title" = "A este archivo del juego le faltan sombreadores";
+"img.noShaders.body" = "A «%@» le faltan sombreadores (puede que lo hayan pasado de mano en mano o recortado). El juego funciona, pero irá a tirones. Vuelve a exportar este juego con el lanzador de S2Arm de tu ordenador y pon aquí juntos el .s2arm y el .img nuevos.";
 "img.pairMismatch.title" = "El .s2arm y el .img son de exportaciones distintas";
 "img.pairMismatch.body" = "«%@» no se exportó junto con el otro archivo de este juego (el .s2arm y el .img deben ser una pareja de la misma exportación), así que el juego puede no iniciarse o cerrarse inesperadamente. Se importó de todos modos; si hay problemas, vuelve a poner juntos el .s2arm y el .img de este juego de la carpeta «S2Arm Game Packs» de tu ordenador.";
 "img.updateSkipped.title" = "Actualización de shaders omitida";
@@ -686,9 +686,10 @@
 "cert.source.p12" = ".p12 importado";
 "cert.source.pc" = "Desde tu ordenador";
 "addrshort.title" = "El sistema de este dispositivo no puede dar a las apps suficiente rango de direcciones para este juego";
-"addrshort.body" = "Este juego necesita al empezar un gran rango continuo de direcciones y el sistema de este dispositivo no puede dar tanto a las apps (no tiene nada que ver con el almacenamiento; liberar espacio no ayuda): puede ir muy lento o quedarse parado al principio. Puedes tocar «Iniciar de todos modos» para probar; para jugar con normalidad, usa un iPhone o iPad con más memoria (dan a las apps un rango de direcciones mayor) o espera a una versión posterior.";
-"addrshort.body.tv" = "Este juego necesita al empezar un gran rango continuo de direcciones y el sistema de este dispositivo no puede dar tanto a las apps (no tiene nada que ver con el almacenamiento; liberar espacio no ayuda): puede ir muy lento o quedarse parado al principio. Puedes seleccionar «Iniciar de todos modos» para probar; para jugar con normalidad, usa un dispositivo con más memoria (da a las apps un rango de direcciones mayor) o espera a una versión posterior.";
-"host.startAnyway" = "Iniciar de todos modos";
+"addrshort.body" = "Este juego necesita al empezar un gran rango continuo de direcciones y el sistema de este dispositivo no puede dar tanto a las apps (no tiene nada que ver con el almacenamiento; liberar espacio no ayuda): puede ir muy lento o quedarse parado al principio. Puedes tocar «Probar de todos modos» para probar; para jugar con normalidad, usa un iPhone o iPad con más memoria (dan a las apps un rango de direcciones mayor) o espera a una versión posterior.";
+"addrshort.body.tv" = "Este juego necesita al empezar un gran rango continuo de direcciones y el sistema de este dispositivo no puede dar tanto a las apps (no tiene nada que ver con el almacenamiento; liberar espacio no ayuda): puede ir muy lento o quedarse parado al principio. Puedes seleccionar «Probar de todos modos» para probar; para jugar con normalidad, usa un dispositivo con más memoria (da a las apps un rango de direcciones mayor) o espera a una versión posterior.";
+"host.tryAnyway" = "Probar de todos modos";
+"host.back" = "Volver";
 /* iPad 外接键盘改键页（ios/keyboard_settings.m，#1869）：除菜单项 / 标题 / 说明外，文案同 Mac 启动器（launchers/shared input.*） */
 "kbd.menu" = "Teclado y ratón…";
 "kbd.title" = "Teclado y ratón";

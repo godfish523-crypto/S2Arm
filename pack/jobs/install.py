@@ -1503,6 +1503,14 @@ def pack_files(pack):
             if p.is_file() and p.relative_to(pack).as_posix() not in ("game.img", "game.img.v") and not p.relative_to(pack).as_posix().startswith(".imgsrc/")]
 
 
+def require_shaders(entries, pack):
+    """导出的 .s2arm 必须带着色器库（12-10：没带的包导进手机，起局缺 b-<链>、全靠现编、玩起来卡；这是我们产物的缺陷，导出失败、不交出去）。
+    entries = pack_files 的结果；资源包目录里一个 shaders/ 文件都没有 → Failure"""
+    if not any(n.startswith("pack/shaders/") for n, _ in entries):
+        raise Failure("这款的资源包里没有着色器库（shaders/），导出的包玩起来会卡，没有导出。请重新「打 iPhone 包」后再导出。",
+                      code="pack_missing", internal=f"{pack}：pack_files 里没有 pack/shaders/ 条目")  # 非玩家句
+
+
 def s2arm_bytes(gid, cat, files, *, source_sha, pack_id, signer):
     """.s2arm 容器（iOS 与安卓同一份格式，《文件与程序管理体系》B 项）→ 压好的字节：tar（只用 ustar、只有普通文件条目；路径放不进 ustar 就报错）
     整体压一个带内容校验的 zstd 帧；第一个条目 s2arm.json（格式、程序号、名字版本、host_abi、约定号、改写器指纹、程序 sha、资源包号、
@@ -1600,7 +1608,9 @@ def export_s2arm(c, gid, *, folder=None, sign=True, step=0, total=3):
         files = [("program/" + p.relative_to(pkg).as_posix(), p) for p in sorted(pkg.rglob("*"))
                  if p.is_file() and p.name not in (program_pack.META, program_pack.KEY, program_pack.CATALOGUE)]
         manifest = read(Path(pack) / "manifest.json", {})
-        data = s2arm_bytes(gid, cat, files + pack_files(pack), source_sha=source_sha, pack_id=(manifest or {}).get("index_sha256", ""),
+        pf = pack_files(pack)
+        require_shaders(pf, pack)
+        data = s2arm_bytes(gid, cat, files + pf, source_sha=source_sha, pack_id=(manifest or {}).get("index_sha256", ""),
                            signer=dict(mode=signed_with["mode"], team=signed_with["team"]) if signed_with else None)
     c.begin("写进「S2Arm 游戏包」文件夹" if folder is None else "写进这款的游戏文件夹", step + 3, total)
     own = folder is None
@@ -3544,6 +3554,7 @@ def installed_s2arm_on(c, udid, rec=None):
         rows = devpush_client(c, udid, "-", w).apps()
     if rows is None:
         return None
+    c.__dict__.setdefault("_bids_on", {})[udid] = {str(r[0]).lower() for r in rows if r}   # 手机上实际装着的全部包名（总控台按它核独立 App 记录，host_update._app_rows）
     main = main_executable(c)
     skip = standalone_bids(rec)
     apps = []
@@ -3943,20 +3954,35 @@ def push_game(c, gid, ph, steps=True):
 #   资源包照通用壳的位置推（ph.push / push_pack 不改）。设备记录 apps[游戏号] 记独立 App，games[游戏号] 只给通用壳用
 APP_STAGE = "组这款的独立 App"
 APP_BUNDLE_FIXED = "描述文件是显式 App ID，只能用它那一个包名 {0}：每款独立 App 和通用 S2Arm 都装成它，装一个会顶掉另一个。"
-APP_BUNDLE_REPLACE_ASK = "装这款会顶掉手机上的{0}：你的描述文件只允许一个包名（{1}），装上后被顶掉的那个就打不开了。它的存档还留在手机上这个包名的数据里，以后换回来接着能玩。"
+APP_BUNDLE_REPLACE_ASK = "这次安装会顶掉手机上的{0}：你的描述文件只允许一个包名（{1}），装上后被顶掉的那个就打不开了。它的存档还留在手机上这个包名的数据里，以后换回来接着能玩。"
 SHELL_NAME = "通用 S2Arm（里面的游戏都要重新推）"
 
 
-def bundle_replace_check(c, ph, gid, bid):
+def bids_on_phone(c, udid):
+    """这台手机上实际装着的全部包名（小写集合）；本作业现查过就用记下的，没查过现查一次；列不出 → None"""
+    got = c.__dict__.get("_bids_on", {}).get(udid)
+    if got is None and udid:
+        try:
+            installed_s2arm_on(c, udid)
+        except (Failure, OSError, subprocess.SubprocessError):
+            return None
+        got = c.__dict__.get("_bids_on", {}).get(udid)
+    return got
+
+
+def bundle_replace_check(c, ph, gid, bid, *, shell=False):
     """显式描述文件（只允许一个包名）装独立 App：手机上同包名已装着别的款或通用 S2Arm → 先问玩家（#1941：原先装完才黄字说顶掉了，动森已经打不开）。
+    shell=True：装的是通用 S2Arm 本身（install_shell，#2715：原先不问，装完才从记录里删掉被顶掉的独立 App），只问同包名的独立 App，gid 传空。
     玩家点继续（请求带 acceptBundleReplace）才装；设备记录里没有同包名的别的东西不问"""
     if c.r.get("acceptBundleReplace") is True:
         return
     rec = layout.load_device(c, ph.key)
     same = lambda b: str(b or "").lower() == bid.lower()
     names = [app_meta(c, g)[1] for g, v in (rec.get("apps") or {}).items() if g != gid and same((v or {}).get("bundleId"))]
-    if rec.get("shellId") and same(rec.get("bundleId")):
+    if not shell and rec.get("shellId") and same(rec.get("bundleId")):
         names.append(SHELL_NAME)
+    if names and bid.lower() not in (bids_on_phone(c, ph.key) or {bid.lower()}):
+        return   # 记录里有、手机上这个包名已经没了（玩家在手机上删了）：什么也顶不掉，不问（#2715）；列不出照问
     if names:
         raise Failure(APP_BUNDLE_REPLACE_ASK.format("、".join(f"「{n}」" for n in names), bid), code="app_bundle_replace_confirm")
 SHELL_DISTRIBUTION = "现在用的证书缺「调试权限（get-task-allow）」（分发证书），通用 S2Arm 里的游戏打不开：在设置里把出法改成「独立 App」就能玩。"
@@ -4086,7 +4112,7 @@ def export_app(c, gid):
             devcert.stored(c)   # 证书缺件 → devcert_missing
             bid, _ = devcert.bundle_id(devcert.parse_profile(devcert.stored(c)[1]), gid)
             stage = tmp / "stage"
-            r = subprocess.run(["/usr/bin/ditto", "-x", "-k", str(ipa), str(stage)], capture_output=True, text=True) if os.name != "nt" else None
+            r = subprocess.run(["/usr/bin/ditto", "-x", "-k", str(ipa), str(stage)], capture_output=True, text=True) if sys.platform == "darwin" else None   # ditto 只有 Mac 有：Linux 原先也走它，FileNotFoundError
             if r is None:
                 import zipfile
                 with zipfile.ZipFile(ipa) as z:
@@ -4388,6 +4414,8 @@ def install_shell(c, ph, steps=True):
         tools = ph.W.impactor.bundled(c.r.get("resources")) or {}
         exe = ph.W.plumesign_path(tools.get("plumesign"))
         win_cert_gate(c, ph.W, exe)
+    if ph.bid:   # 显式描述文件只有一个包名：同包名装着独立 App 的话，装壳会顶掉它，先问（#2715，同 put_app）
+        bundle_replace_check(c, ph, "", ph.bid, shell=True)
     games = list(rec.get("games") or {})
     stages = 4 if games else 3
     backup = save_backup_wanted(c)
@@ -4794,6 +4822,23 @@ def update_prepare(c):
     return dict(prepared=[], updated=[], manual=True)
 
 
+def forget_gone_apps(c, ph, rec):
+    """设备记录里的独立 App，手机上已经没有了（玩家在手机上删了）→ 从记录里去掉并写回，返回新记录；列不出手机上的 App 照原记录。
+    #2715 D-HBWC：手机上壳和独立 App 都删了，记录里还留着独立 App、没有壳号，「安装 S2Arm」走「只装了独立 App → 只重签它们」那条，
+    0.6 秒报完成、什么都没装，玩家装不回去"""
+    apps = rec.get("apps") or {}
+    present = bids_on_phone(c, ph.key) if apps else None
+    if present is None:
+        return rec
+    keep = {g: v for g, v in apps.items() if str((v or {}).get("bundleId") or "").lower() in present}
+    if len(keep) == len(apps):
+        return rec
+    note(c, f"手机上已经没有这些独立 App，从设备记录里去掉：{', '.join(sorted(set(apps) - set(keep)))}")  # 非玩家句
+    rec = dict(rec, apps=keep)
+    layout.save_device(c, ph.key, rec)
+    return rec
+
+
 def update_phone(c):
     """「更新 iPhone 上的 S2Arm」：用本版壳 + 手机上各款已有的程序模块组新容器 → 签名 → 只装 App；资源包（IMG）、直连库只推变了的（通常一个都不推），
     手机上的游戏库、存档不动。新壳认不得的款（要按新版重新出包）：没带 acceptStale 就停下报 container_stale 列出它们，玩家确认后不带它们装
@@ -4813,7 +4858,7 @@ def _update_phone(c):
         if hint:
             raise Failure(hint, code="device_not_connected") from e
         raise
-    rec = layout.load_device(c, ph.key)
+    rec = forget_gone_apps(c, ph, layout.load_device(c, ph.key))
     if rec.get("apps") and not rec.get("shellId") and not wants_shell(c):
         # 这台只装了独立 App、游戏库里也没有哪款选通用 S2Arm（分发证书玩家的常态）：「更新」只重签独立 App，不顺手装一个通用壳（占 App 名额，分发证书签的还打不开游戏）。
         #   有款选了通用 S2Arm 就照装（11-21 D-R23F：只装着独立 App 的手机推通用 S2Arm 的款报「先装 S2Arm」，点「安装 S2Arm」却 0.4 秒「完成」、什么都没装，死循环）
