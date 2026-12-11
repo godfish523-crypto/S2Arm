@@ -9,6 +9,9 @@ void nvn_dirty_stat(int *live, int *peak, int *cap);                // number of
 void nvn_dirty_remove_range(const void *mem);                     // Pool destruction: restore protected pages to writable and mark invalid
 int nvn_dirty_tracked(const void *addr, size_t len);
 void nvn_dirty_protect(const void *addr, size_t len);              // Set the covered pages read-only
+// 同 nvn_dirty_protect，但先做只读 acquire 预过滤避免已 PG_PROT 页发无谓 CAS RMW，
+// 且返回 1 当且仅当 [addr, addr+len) 覆盖的每一页均已落锁 PG_PROT 且跟踪可靠（无并发 PG_BUSY / 无 mprotect 失败）。
+int nvn_dirty_protect_armed(const void *addr, size_t len);
 // 保护分块（页数，相对所属映射起点对齐）。0 = 逐页（共享默认，与 main 一致；Apple 路径也编本文件）。
 // 安卓直连在第一次纹理上传前设 1 MiB（debug.s2a.chunk_kb 可调），避免逐页 mprotect 切碎 AHB 映射。
 // 换底（AHB 换页）后重建跟踪：原地重置状态、发布新映射代际、按分块重新加保护。

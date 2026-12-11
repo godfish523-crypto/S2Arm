@@ -753,17 +753,26 @@ int nvn_dirty_tracked(const void *addr, size_t len) {
 // The tracked range holding [addr, addr+len), as a handle a caller keeps (packaged textures: the scan over every range ran twice per texture lookup). NULL = untracked
 const void *nvn_dirty_span(const void *addr, size_t len) { return len ? find_span((uintptr_t)addr, len) : NULL; }
 // Set read-only: mark the pages BUSY first and mark them PROT only after mprotect has landed (for the order and the invariant see the state notes at the top of the file)
-void nvn_dirty_protect(const void *addr, size_t len) {
+int nvn_dirty_protect_armed(const void *addr, size_t len) {
     range_t *r = len ? find_span((uintptr_t)addr, len) : NULL;
-    if (!r) return;
+    if (!r) return 0;
     uintptr_t a = (uintptr_t)addr, p = (a - r->base) >> g_shift, q = (a + len - 1 - r->base) >> g_shift;
     // 按整块加保护：块边界以所属映射为基准，连续块合并成一次 mprotect。
     // 逐页/跨块保护都会在映射里制造新的 VMA，而实测恢复后不合并（32 MiB AHB：1 条 → 65 条）。
     uintptr_t fp = chunk_first_page(r, p), lq = chunk_last_page(r, q);
     uintptr_t run = 0; int open = 0;
+    int all_armed = 1;
     for (uintptr_t i = fp; i <= lq + 1; i++) {
-        uint8_t st = PG_NONE;
-        int took = i <= lq && atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY);
+        int took = 0;
+        if (i <= lq) {
+            uint8_t cur = atomic_load_explicit(&r->state[i], memory_order_acquire);
+            if (cur == PG_NONE) {
+                uint8_t st = PG_NONE;
+                took = atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY);
+                if (!took) cur = st;
+            }
+            if (!took && i >= p && i <= q && cur != PG_PROT) all_armed = 0;
+        }
         if (took && !open) { run = i; open = 1; }
         if (!took && open) {
             // 只有整段成功才记 PG_PROT；失败则记未跟踪并置“跟踪不可靠”，让查询走保守路径。
@@ -771,11 +780,15 @@ void nvn_dirty_protect(const void *addr, size_t len) {
                 for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_PROT);
             } else {
                 for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_NONE);
-                atomic_store(&g_track_unreliable, 1);
+                atomic_store(&g_track_unreliable, 1); all_armed = 0;
             }
             open = 0;
         }
     }
+    return all_armed && atomic_load_explicit(&r->live, memory_order_acquire) && !nvn_dirty_tracking_unreliable();
+}
+void nvn_dirty_protect(const void *addr, size_t len) {
+    (void)nvn_dirty_protect_armed(addr, len);
 }
 uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
 int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_t stamp) {
