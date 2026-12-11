@@ -7,6 +7,7 @@
 // 带 GPU 时长上报（API 35 reportActualWorkDuration2）和图形管线会话（API 36）。按同一帧的完成证据上报。
 #include "adpf_hint.h"
 #include "system_tuning.h"
+#include "capacity_affinity.h"
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -660,8 +661,7 @@ void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) {
     }
     const uint64_t elapsed = now - began;
     if (elapsed > (uint64_t)INT64_MAX || !backend_init()) { pthread_mutex_unlock(&mu); return; }
-    extern void s2a_capacity_note_present(uint64_t now_ns) __attribute__((weak));
-    if (s2a_capacity_note_present) s2a_capacity_note_present(now);
+    s2a_capacity_note_present(now);   // capacity_affinity.cpp 与本文件同进 core-link；宿主单测由替身给
     int cap = backend_caps();
 #ifndef S2A_ADPF_TEST
     if (cap & CAP_PIPELINE) {
