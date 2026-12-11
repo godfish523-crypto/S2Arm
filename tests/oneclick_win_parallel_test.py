@@ -28,7 +28,7 @@ def chk(name, want, got):
     ok = want == got; bad += not ok
     print(f'{"通" if ok else "不通"} {name}：期望 {want!r} → 真结果 {got!r}')
 
-chk('metal 内存常数：Mac（非 Windows、非 Linux）1065 / 420', (1065, 420), ow.metal_mb())
+chk('metal 内存常数：Mac（非 Windows、非 Linux）256 / 128', (256, 128), ow.metal_mb())
 ow.LINUX = True
 chk('metal 内存常数：Linux 256 / 160', (256, 160), ow.metal_mb())
 ow.LINUX = False

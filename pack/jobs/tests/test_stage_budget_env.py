@@ -33,7 +33,8 @@ class StageBudgetEnv(unittest.TestCase):
         self.assertEqual(len(direct), 2)  # Android 与 Apple 的两处消费者。
         script = 'source "$1/tools/cores.sh"; s2a_lanes() { echo "$S2A_LANES"; }; s2a_cores || exit; ( ' + extract + '; printf "%s " "$J" ); '
         script += '; '.join(x + '; printf "%s " "$CT"' for x in direct)
-        env = dict(env, S2A_NICE='0', S2A_CORES_QUIET='1', S2A_NCPU=str(cpu),
+        # metal 峰值 / p90 钉成 1065 / 420：这里验各阶段预算的取法与优先级，期望按 2805 / 420 手算；缺省常数见 tests/cores_lanes_test.sh ⑫b
+        env = dict(env, S2A_NICE='0', S2A_CORES_QUIET='1', S2A_NCPU=str(cpu), S2A_DIRECT_METAL_PEAK_MB='1065', S2A_DIRECT_METAL_P90_MB='420',
                    S2A_MEM_TOTAL_GB=str(memory), S2A_LANES=str(lanes),
                    S2A_MEM_AVAIL_MB=str(memory * 1024 if avail is None else avail))   # 此刻可用内存：缺省 = 整机空闲
         env.pop('S2A_JOBS', None)  # 实跑 cores 的 CPU/道数分配；只替换活跃道数探测，不写真实登记。

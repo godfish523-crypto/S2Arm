@@ -649,13 +649,15 @@ def mem_avail_mb():
 WIN_METAL_PEAK_MB, WIN_METAL_P90_MB = 128, 96
 # Linux（Darling 里跑 Apple 的 metal）：12-10 实测编批库段 1503 个进程 /proc VmHWM max 196、p99 136、p90 120（活过 1.5 秒的 p90 130），向上取整
 LINUX_METAL_PEAK_MB, LINUX_METAL_P90_MB = 256, 160
+# Mac：同 tools/cores.sh 缺省（12-10 重量 RSS 最大 189、p90 102，向上取整；原 1065 / 420 是编批库每批源码封顶 0.5 MB 之前量的）
+MAC_METAL_PEAK_MB, MAC_METAL_P90_MB = 256, 128
 
 
 def metal_mb():
-    """(单个 metal 编译进程峰值 MB, 每路 p90 MB)：Windows、Linux 用上面实测值；Mac 1065 / 420"""
+    """(单个 metal 编译进程峰值 MB, 每路 p90 MB)：Windows、Linux、Mac 各用上面实测值"""
     if WIN: return WIN_METAL_PEAK_MB, WIN_METAL_P90_MB
     if LINUX: return LINUX_METAL_PEAK_MB, LINUX_METAL_P90_MB
-    return 1065, 420
+    return MAC_METAL_PEAK_MB, MAC_METAL_P90_MB
 
 
 def parallel(jobs, gb, avail_mb=None):

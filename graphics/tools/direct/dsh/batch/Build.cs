@@ -904,10 +904,10 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
     //   按此刻空闲内存重算同一公式（不再扣主进程），上限本单核数 S2A_JOBS，下限 -j。读不到空闲内存（Windows 等）照旧 -j。
     //   实测（16 GB / 8 核、开头空闲 4.8–5.8 GB → -j 1）：编批库单核约 16 分钟、1 万多键的 _se 单核二十多分钟；到这两段时空闲 5.4–5.6 GB，重算是 4 路
     // 一个 metal 编译进程的内存（MB）：峰值 / 每路 p90，按平台取（环境 S2A_DIRECT_METAL_PEAK_MB / _P90_MB 覆盖）。
-    //   Mac 1065 / 420；Windows 128 / 96（12-10 实测 metal.exe 编批库段 1503 个进程峰值工作集 max 93、p90 84，向上取整，同 pack/orch/oneclick_win.py WIN_METAL_PEAK_MB）。
+    //   Mac 256 / 128（12-10 重量：编批库每批源码封顶 0.5 MB 后，1508 个进程 RSS 最大 103、p90 88，另一款最大 189、p90 102；原 1065 / 420 是封顶前 11-04 量的，同 tools/cores.sh）；Windows 128 / 96（12-10 实测 metal.exe 编批库段 1503 个进程峰值工作集 max 93、p90 84，向上取整，同 pack/orch/oneclick_win.py WIN_METAL_PEAK_MB）。
     //   原先 Windows 也按 Mac 的数算，32 线程机器空闲 2.5 GB 时只开 1 路
     //   Linux 256 / 160（12-10 实测 Darling 里 Apple metal 编批库段 1503 个进程 VmHWM max 196、p90 120，同 oneclick_win.py LINUX_METAL_PEAK_MB）
-    internal static readonly int MetalPeakMb = OperatingSystem.IsWindows() ? 128 : OperatingSystem.IsLinux() ? 256 : 1065, MetalP90Mb = OperatingSystem.IsWindows() ? 96 : OperatingSystem.IsLinux() ? 160 : 420;   // 平台例外：Windows metal.exe、Linux（Darling）与 Mac 编译器内存不同
+    internal static readonly int MetalPeakMb = OperatingSystem.IsWindows() ? 128 : 256, MetalP90Mb = OperatingSystem.IsWindows() ? 96 : OperatingSystem.IsLinux() ? 160 : 128;   // 平台例外：Windows metal.exe、Linux（Darling）与 Mac 编译器内存不同
     static int LiveLanes(string phase)
     {
         static int Env(string n, int d) => int.TryParse(Environment.GetEnvironmentVariable(n), out var v) && v > 0 ? v : d;
