@@ -127,6 +127,7 @@ static uint64_t input_sig_reference(const struct rp_shader_req *q,
     }
     ADD(any); ADD(un); ADD(pc->storage_buffer_offset_alignment); ADD(rp_S.nattr);
     for (int i = 0; i < 16; i++) ADD(i < rp_S.nattr ? rp_S.attr[i].fmt : 0);
+    for (int i = 16; i < rp_S.nattr && i < NVN_VATTR_MAX; i++) ADD(rp_S.attr[i].fmt);   // NVN2 的 16..31 槽（main 加的）
     for (unsigned st = 0; st < RP_PROG_STAGES; st++) if (stages & (1u << st)) {
         uint32_t mask = 0;
         for (int i = 0; i < 16; i++) if (rp_S.ubo[st][i].size) mask |= 1u << i;
@@ -167,10 +168,10 @@ static void check_input(void) {
         rp_S.ubo[st][st].size = 16;
     }
     const unsigned masks[] = {1, 3, 7, 27, 31};
-    for (int n = -1; n <= 17; n++) for (int i = 0; i < 8; i++) {
+    for (int n = -1; n <= NVN_VATTR_MAX + 1; n++) for (int i = 0; i < 8; i++) {
         const unsigned stages = masks[(unsigned)(n + 1 + i) % (sizeof masks / sizeof *masks)];
         rp_S.nattr = n;
-        for (int j = 0; j < 16; j++) rp_S.attr[j].fmt = 31 * j + n + 2;
+        for (int j = 0; j < NVN_VATTR_MAX; j++) rp_S.attr[j].fmt = 31 * j + n + 2;
         memset(q.rt_format, 0, sizeof q.rt_format);
         q.rt_format[i] = 130 + i; q.rt_count = i + 1;
         rp_S.chmask.mask = 15u << (i * 4);
