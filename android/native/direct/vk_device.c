@@ -309,14 +309,19 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     enabled_features.sparseBinding = VK_FALSE;
     enabled_features.sparseResidencyBuffer = VK_FALSE;
     enabled_features.sparseResidencyImage2D = VK_FALSE;
-    // #1456：与通用侧同一个能力位——capprobe 结果文件判 gs_occlusion 可用才启用 GS；
-    // 名单/探测/运行时回写说不行（或无结果文件）就关，走已验证的转计算。
-    // 直连执行层首版不建 GS 管线，此位只决定设备特性是否启用并如实进入 caps JSON。
-    // #1482：s2a_vk_gs_path 内正向落 "graphics GS path: ..." 一行并内置
-    // debug.s2a.gs_path 双门强制开关（native/direct/gs_path.c）。符号弱引用：
-    // 只链 vk_device.c 的宿主探针照旧能链接（NULL→关 GS，与无判定文件同向安全）。
-    enabled_features.geometryShader =
-        s2a_vk_gs_path && s2a_vk_gs_path(features.geometryShader, NULL) ? VK_TRUE : VK_FALSE;
+    // #3033：设备支持几何着色器就启用。capprobe 判的是「几何 + 遮挡查询」组合会不会丢设备（#1456 G710 r32p1），
+    //   不是几何着色器能不能用：原先组合判不过（或没判定）就整个关掉，而直连没有计算替代，带几何阶段的程序一律拒编、绘制全丢。
+    //   现在组合只决定 gs_occlusion_ok：不安全时后端在带几何阶段的绘制前结束遮挡查询、按可见处理（backend_vulkan.c）。
+    //   s2a_vk_gs_path（native/direct/gs_path.c，含 debug.s2a.gs_path 双门强制开关）返回组合是否安全；弱引用为空 = 没有判定 = 不安全。
+    VkBool32 hw_gs = features.geometryShader;
+#ifndef __ANDROID__
+    if (getenv("S2A_VK_TEST_HIDE_GS")) hw_gs = VK_FALSE;   // 宿主单测：模拟设备没有 geometryShader（lavapipe 本身有）
+#endif
+    const char *gs_why = "no-provider";
+    out->gs_occlusion_ok = s2a_vk_gs_path && s2a_vk_gs_path(hw_gs, &gs_why) ? VK_TRUE : VK_FALSE;
+    enabled_features.geometryShader = hw_gs;
+    fprintf(stderr, "[s2a] vk geometry: geometryShader=%s，几何+遮挡查询=%s（%s）\n",
+            hw_gs ? "开" : "设备不支持", out->gs_occlusion_ok ? "安全" : "不安全：带几何阶段的绘制不挂遮挡查询、按可见", gs_why);
     enabled_features.tessellationShader =
         (features.tessellationShader && out->properties.limits.maxTessellationPatchSize > 0)
             ? VK_TRUE : VK_FALSE;

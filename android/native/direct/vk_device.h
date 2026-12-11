@@ -76,6 +76,9 @@ struct s2a_vk_device {
     // GPU 时间戳换算到游戏时钟需要用它求 GPU 域与 CLOCK_MONOTONIC 的偏移。
     int calibrated_timestamps;
     VkPhysicalDeviceFeatures core_features;
+    // #3033：几何着色器只看设备支持不支持；「几何 + 遮挡查询」组合安不安全另记（capprobe 判 supported 才算安全）。
+    //   不安全时后端在带几何阶段的绘制前结束遮挡查询、该查询按可见处理（backend_vulkan.c OCC_FORCED_VISIBLE），不再整个关掉几何着色器
+    VkBool32 gs_occlusion_ok;
     uint32_t device_extension_count;
     int memory_budget_enabled;   // VK_EXT_memory_budget 已启用（只读 heap usage/budget 监控；不参与淘汰）
     // descriptor indexing 仅建可选设备能力；编译器的 non-uniform profile 仍独立关闭。

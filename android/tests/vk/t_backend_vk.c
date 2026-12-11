@@ -3068,6 +3068,72 @@ static int load_shader_pair(const char *dir, const char *vs_name, const char *fs
     return 1;
 }
 
+// #3033：几何 + 遮挡查询组合不安全（无探针结果）时几何着色器照开，带几何阶段的绘制前结束查询、读回按可见（≥1）；
+//   组合安全（探针 supported）时照常计数。两笔：剪裁区 0（一个样本都不出）的几何阶段绘制、覆满的几何阶段绘制，各在自己的查询里。
+void nvn_gpu_vk_test_gsocc_no_force(int on);
+static uint64_t g_gso_occ[2]; static uint32_t g_gso_n;
+static void gso_done(void *user, const nvn_gpu_done *d) { (void)user; g_gso_n = d->nocclusion; for (uint32_t i = 0; i < 2 && i < d->nocclusion && d->occlusion; i++) g_gso_occ[i] = d->occlusion[i]; on_done(NULL, d); }
+static void t_gs_occlusion(const char *dir, int want_forced) {
+    static const char *names[3] = {"gs_probe.vert", "gs_probe.frag", "gs_probe.geom"};
+    nvn_gpu_shader sh[3] = {0}; void *mem[3] = {0};
+    nvn_gpu_layout_ent ent[3]; nvn_gpu_layout layout[3]; nvn_gpu_err e = {0};
+    memset(ent, 0, sizeof ent); memset(layout, 0, sizeof layout);
+    nvn_gpu_caps cp; nvn_gpu_caps_get(&cp);
+    CHECK((cp.caps & NVN_GPU_CAP_GEOMETRY) && g_dev.core_features.geometryShader == VK_TRUE, "GS+occ：设备支持就开几何着色器（能力位 %d）", !!(cp.caps & NVN_GPU_CAP_GEOMETRY));
+    CHECK(g_dev.gs_occlusion_ok == (want_forced ? VK_FALSE : VK_TRUE), "GS+occ：组合安全位 %u（期望 %d）", (unsigned)g_dev.gs_occlusion_ok, !want_forced);
+    for (int st = 0; st < 3; st++) {
+        char path[512]; size_t len = 0; snprintf(path, sizeof path, "%s/%s.spv", dir, names[st]); mem[st] = read_file(path, &len);
+        CHECK(mem[st] != NULL, "GS+occ shader %d exists", st); if (!mem[st]) goto cleanup;
+        ent[st].set = 0; ent[st].binding = st == 0 ? 0 : st == 1 ? 2 : 1;
+        ent[st].cls = NVN_GPU_RES_UBO; ent[st].access = NVN_GPU_ACC_R; ent[st].count = 1; ent[st].stages = 1u << st;
+        layout[st].ent = &ent[st]; layout[st].nent = 1;
+        nvn_gpu_shader_src src = {0}; src.stage = (nvn_gpu_stage)st; src.kind = NVN_GPU_BLOB_SPIRV;
+        src.blob = mem[st]; src.bytes = len; src.entry = "main"; src.layout = &layout[st];
+        nvn_gpu_rc r = nvn_gpu_shader_load(&src, &sh[st], &e);
+        CHECK(OK(r), "GS+occ stage %d load: %d %s", st, r.code, e.why); if (!OK(r)) goto cleanup;
+    }
+    {
+        nvn_gpu_pipe_desc pd = {0}; pd.poly.mode = NVN_POLYGON_MODE_FILL; pd.color.logic_op = 3;
+        for (int st = 0; st < 3; st++) pd.st[st].sh = sh[st];
+        pd.cfmt[0] = NVN_FORMAT_RGBA8; pd.samples = 1; pd.prim = 0; pd.chmask.mask = 15;
+        nvn_gpu_pipe pipe = NULL; nvn_gpu_rc r = nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &pipe, &e);
+        CHECK(OK(r), "GS+occ pipeline: %d %s", r.code, e.why); if (!OK(r)) goto cleanup;
+        const float values[3][4] = {{0,.25f,0,0}, {0,.5f,0,1}, {0,.25f,0,0}};
+        nvn_gpu_buf ub[3] = {0}; for (int i = 0; i < 3; i++) ub[i] = make_buf(16, NVN_GPU_MEM_SHARED, values[i]);
+        nvn_gpu_tex tex = make_tex(4, 4, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER); nvn_gpu_view view = make_view(tex);
+        nvn_gpu_cmd c = NULL; nvn_gpu_cmd_desc cd = {2, "GSOCC"};
+        CHECK(OK(nvn_gpu_cmd_begin(&cd, &c, &e)), "GS+occ cmd_begin：%d %s", e.rc.code, e.why);
+        if (c) {
+            nvn_gpu_pass_desc pass = {0}; pass.ncolor = 1; pass.color[0].view = view;
+            pass.color[0].load = NVN_GPU_LOAD_CLEAR; pass.color[0].store = NVN_GPU_STORE_STORE;
+            pass.w = 4; pass.h = 4; pass.layers = 1; pass.occlusion = 2; nvn_gpu_pass_begin(c, &pass);
+            nvn_gpu_set_pipe(c, pipe);
+            for (int st = 0; st < 3; st++) { nvn_gpu_binding b = {0}; b.cls = NVN_GPU_RES_UBO; b.u.b.buf = ub[st]; b.u.b.len = 16; nvn_gpu_bind(c, (nvn_gpu_stage)st, &b, 1); }
+            nvn_gpu_dyn dyn = {0}; dyn.nvp = 1; dyn.vp[0][2] = dyn.vp[0][3] = 4; dyn.vp[0][5] = 1; dyn.has_sc = 1;
+            nvn_gpu_draw_args draw = {0}; draw.prim = 0; draw.count = draw.instances = 1;
+            dyn.sc[2] = dyn.sc[3] = 0; nvn_gpu_set_dyn(c, &dyn);              // 槽 0：剪裁区 0，一个样本都不出
+            nvn_gpu_occlusion(c, 0); nvn_gpu_draw(c, &draw); nvn_gpu_occlusion(c, -1);
+            dyn.sc[2] = dyn.sc[3] = 4; nvn_gpu_set_dyn(c, &dyn);              // 槽 1：覆满
+            nvn_gpu_occlusion(c, 1); nvn_gpu_draw(c, &draw); nvn_gpu_occlusion(c, -1);
+            nvn_gpu_pass_end(c);
+            g_gso_n = 0; g_gso_occ[0] = g_gso_occ[1] = ~0ull;
+            nvn_gpu_rc cr = nvn_gpu_cmd_commit(c, 210, gso_done, NULL, &e);
+            CHECK(OK(cr), "GS+occ commit：%d %s", cr.code, e.why);
+            cr = nvn_gpu_fence_wait(210, S2A_TEST_FENCE_NS, &e);
+            CHECK(OK(cr), "GS+occ wait：%d %s", cr.code, e.why);
+            printf("GS+occ（组合%s）：槽 0 剪裁区 0 → %llu，槽 1 覆满 → %llu\n", want_forced ? "不安全" : "安全",
+                   (unsigned long long)g_gso_occ[0], (unsigned long long)g_gso_occ[1]);
+            CHECK(g_gso_n == 2 && (want_forced ? g_gso_occ[0] >= 1 : g_gso_occ[0] == 0) && g_gso_occ[1] >= 1,
+                  "GS+occ 读回：槽 0 %llu（期望 %s）、槽 1 %llu（期望 ≥1）", (unsigned long long)g_gso_occ[0],
+                  want_forced ? "≥1，按可见" : "0，照常计数", (unsigned long long)g_gso_occ[1]);
+        }
+        for (int i = 0; i < 3; i++) nvn_gpu_buf_release(ub[i], NULL, NULL);
+        nvn_gpu_view_release(view); nvn_gpu_tex_release(tex);
+    }
+cleanup:
+    for (int st = 0; st < 3; st++) { if (sh[st]) nvn_gpu_shader_release(sh[st]); free(mem[st]); }
+}
+
 // GS 专属：同一图形管线的三个阶段各读自己的 UBO；输出两张 4x4 手算图。
 static void t_gs_pixels(const char *dir) {
     static const char *names[3] = {"gs_probe.vert", "gs_probe.frag", "gs_probe.geom"};
@@ -12621,16 +12687,25 @@ int main(int argc, char **argv) {
         nvn_gpu_err le={0}; CHECK(OK(nvn_gpu_close(5000000000ull,&le)),"logic close"); s2a_vk_device_destroy(&g_dev, 1);
         printf("logicOp-only failures=%d\n",g_fail); return g_fail ? 1 : 0;
     }
+    if (argc > 2 && (!strcmp(argv[2], "--gs-occ-unsafe") || !strcmp(argv[2], "--gs-occ-safe") || !strcmp(argv[2], "--gs-occ-neg"))) {   // #3033（run.sh 按模式给 / 不给探针结果）
+        memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = "gs-occ";
+        if (!open_backend()) return 1;
+        if (!strcmp(argv[2], "--gs-occ-neg")) nvn_gpu_vk_test_gsocc_no_force(1);   // 负控：读回不做强制可见，不安全臂必须红在「GS+occ 读回」
+        t_gs_occlusion(argv[1], strcmp(argv[2], "--gs-occ-safe") != 0);
+        nvn_gpu_err ge = {0}; CHECK(OK(nvn_gpu_close(5000000000ull, &ge)), "GS+occ close"); s2a_vk_device_destroy(&g_dev, 1);
+        return g_fail ? 1 : 0;
+    }
     if (argc > 2 && !strcmp(argv[2], "--gs-no-cap")) {
         memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = "gs-no-cap";
         if (!open_backend()) return 1;
         nvn_gpu_caps cp; nvn_gpu_caps_get(&cp);
-        CHECK(g_dev.core_features.geometryShader == VK_FALSE && !(cp.caps & NVN_GPU_CAP_GEOMETRY), "no probe leaves GS disabled");
+        CHECK(g_dev.core_features.geometryShader == VK_FALSE && !(cp.caps & NVN_GPU_CAP_GEOMETRY), "device without geometryShader leaves GS disabled");
         char path[512]; size_t len = 0; snprintf(path, sizeof path, "%s/gs_probe.geom.spv", argv[1]); void *blob = read_file(path, &len);
         CHECK(blob != NULL, "GS no-cap shader exists");
         nvn_gpu_shader_src ss = {0}; ss.stage = NVN_GPU_SH_GS; ss.kind = NVN_GPU_BLOB_SPIRV; ss.blob = blob; ss.bytes = len; ss.entry = "main";
         nvn_gpu_shader sh = NULL; nvn_gpu_err e = {0}; nvn_gpu_rc sr = nvn_gpu_shader_load(&ss, &sh, &e);
-        CHECK(sr.code == NVN_GPU_E_UNSUPPORTED && !sh, "no capability refuses GS shader before Vulkan");
+        // 拒在能力位这一道（进 Vulkan、SPIR-V 合规核之前），原因要是能力位那一条（SPIR-V 合规也会拒，只核「被拒」看不出是哪一道）
+        CHECK(sr.code == NVN_GPU_E_UNSUPPORTED && !sh && strstr(e.why, "设备没有 geometryShader"), "no capability refuses GS shader before Vulkan（%d %s）", sr.code, e.why);
         if (sh) nvn_gpu_shader_release(sh);
         free(blob);
         CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "GS no-cap close"); s2a_vk_device_destroy(&g_dev, 1);
