@@ -526,6 +526,9 @@ static struct { uintptr_t a, b; } g_log_ev[FAKE_LOG_CAP];
 static uint8_t g_log_unarmed[BLOCK_TEST_PAGES];   // 1 = 这一页加保护被并发解保护挡住（nvn_dirty_page_armed 答 0）
 static uint64_t g_manual_log_reads;
 static uint64_t g_test_log_ser;
+#ifndef T_LOG_APPEND
+#define T_LOG_APPEND() ((void)g_test_log_ser++)   // 一次写缺页：真实现先追加日志事件、推日志序号，再推页代号（draw_same 档在包含本文件前换成它自己的序号）
+#endif
 static int g_test_log_settled;
 #ifdef S2A_TEST_LOG_SERIAL_SKIP
 uint64_t nvn_dirty_log_serial(int *settled) {
@@ -9312,6 +9315,7 @@ static void fake_complete_first(int n) {   // 只做完最早交的 n 段
 }
 static void mirror_dirty(uint8_t *mem, uint64_t *gen, size_t page, uint8_t byte) {
     memset(mem + page * PG, byte, PG);
+    T_LOG_APPEND();
     gen[page] = ++g_dirty_now;
 }
 
