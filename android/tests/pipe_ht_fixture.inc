@@ -175,6 +175,7 @@ static void fixture_concurrent(void) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);   // 不缓冲：变异体越界崩溃前已打出的 FAIL 行不随缓冲丢失
     fixture_growth_and_collisions();
     fixture_allocation_failure();
     fixture_concurrent();

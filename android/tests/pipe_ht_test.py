@@ -67,7 +67,8 @@ extern int pthread_getcpuclockid(pthread_t, clockid_t *);
             subprocess.run([*flags, c_file, "-o", binary], cwd=ROOT, check=True)
             result = subprocess.run([binary], text=True, capture_output=True, timeout=30, cwd=ROOT)
             if want:
-                if result.returncode != 1 or f"FAIL: {want}" not in result.stdout.splitlines():
+                # 变异体先触发预期断言、之后越界崩溃（被信号终止，退出码为负）也算拦住；仍要求预期那条 FAIL 行确实出现
+                if result.returncode == 0 or f"FAIL: {want}" not in result.stdout.splitlines():
                     print(result.stdout + result.stderr, end="")
                     raise SystemExit("expected assertion missing: " + want)
                 print(f"expected failure: {want}", flush=True)
