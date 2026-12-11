@@ -1303,8 +1303,10 @@ static void seg_give_memo(struct desc_memo *m) {
 // 非标准大小的块不进表、照旧销毁；诊断开关 nvk_stg_std=0 退回旧行为（开会话时读一次，同一局里对照要重开会话），缺省开。
 // 池镜像同步的暂存（nvn_gpu_buf_write）另有一条账，见 stg_chunk 一节：一笔写按标准块大小切开，切出来的标准块都走这张表回收，
 // 表容量放大到 SEGPOOL_STG_BIG_N 个位置（原先 32 个）。
-enum { SEGPOOL_STG_BIG_N = 256, SEGPOOL_Q_N = 16 };
+enum { SEGPOOL_STG_BIG_N = 256, SEG_PREWARM_STG_HEADROOM_N = 192, SEGPOOL_Q_N = 16 };
 static struct nvn_gpu_buf_s *g_seg_stg[SEGPOOL_STG_BIG_N]; static uint32_t g_seg_nstg;
+static uint32_t g_seg_stg_prewarm_n;   // 本会话标准暂存余量预触后的池内块数（补齐至 192 块 = 48 MiB）
+static _Atomic uint64_t g_stg_fr_miss_n, g_stg_fr_new_bytes;   // nvk_hitch_log=1 帧级暂存冷建计数（长帧伴随行取走清零）
 static int g_seg_stg_std = 1;   // 只留标准大小（开会话时读 nvk_stg_std；持 g_seg_mu 读写）
 // 暂存写读数（开会话清零，原子累加）：0 写缓冲笔数；1 写入字节；2 拷贝命令条数；3 一笔超过一个标准块的笔数；4 新建暂存块个数；5 新建暂存块字节
 static uint64_t g_stg_wr[6];
@@ -1353,6 +1355,7 @@ static void tex_stg_note_miss(void);
 static void tex_stg_open(void);
 static void tex_stg_spec(const struct s2a_vk_device *dev);
 static void tex_stg_prewarm(void);
+static void stg_headroom_prewarm(void);
 static void tex_stg_drain_locked(void);
 static void tex_batch_flush(struct nvn_gpu_cmd_s *c);
 static void seg_drain(void) {
@@ -3919,6 +3922,9 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
         nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", "D24 替换存储的回读转换管线创建失败");
     pthread_mutex_lock(&g_seg_mu); g_seg_closed = 0;
     g_seg_stg_std = nvn_plat_flag("nvk_stg_std", 1) != 0; g_seg_stg_hit = g_seg_stg_miss = g_seg_stg_kept = g_seg_stg_rej = g_seg_stg_full = 0;
+    g_seg_stg_prewarm_n = 0;
+    atomic_store_explicit(&g_stg_fr_miss_n, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_stg_fr_new_bytes, 0, memory_order_relaxed);
     for (int i = 0; i < 6; i++) __atomic_store_n(&g_stg_wr[i], 0, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&g_seg_mu);
     atomic_store_explicit(&g_mirror_uploads, 0, memory_order_release);
@@ -3926,6 +3932,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     bcdec_prewarm_open();
     g_open = 1;
     tex_stg_prewarm();   // 只在这里轻触；不放进首个游戏帧（nvk_stg_pretouch=0 可关闭）
+    stg_headroom_prewarm();   // Step 2D10-B1：把标准 256 KiB 暂存池补齐预触至 192 块（48 MiB，遵守 1/3 预算与 OOM 熔断）
     return rc(NVN_GPU_OK);
 }
 
@@ -4501,6 +4508,10 @@ static struct nvn_gpu_buf_s *new_staging(struct nvn_gpu_cmd_s *c, uint64_t reque
             result = buf_create_impl(requested, NVN_GPU_MEM_SHARED, NULL, cached_on, &b, &e);
         if (!nvn_gpu_ok(result)) return NULL;
         __atomic_add_fetch(&g_stg_wr[4], 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_stg_wr[5], b->bytes, __ATOMIC_RELAXED);   // 新建的暂存块（表里没取到）
+        if (__builtin_expect(atomic_load_explicit(&g_dq_hitch_log, memory_order_relaxed), 0)) {
+            atomic_fetch_add_explicit(&g_stg_fr_miss_n, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_stg_fr_new_bytes, b->bytes, memory_order_relaxed);
+        }
     }
     if (c->nstaging == c->scap) {
         uint32_t n = c->scap ? c->scap * 2 : 4;
@@ -11192,6 +11203,82 @@ static VkImageAspectFlags copy_face_aspect(const struct nvn_gpu_tex_s *t) {
 enum { COPY_FACE_DEFAULT = 0, COPY_FACE_DEPTH_F32 = 1, COPY_FACE_STENCIL = 2 };
 enum { COPY_SRC_GPU = 0, COPY_SRC_DESWIZZLE = 1, COPY_SRC_HOST_UPLOAD = 2 };
 #include "backend_vulkan_tex_pool.inc"
+
+// Step 2D10-B1：标准 256 KiB 暂存池余量预热（补齐至 192 块 = 48 MiB，逐页预触 4 KiB，不污染运行期 stg_pool_* / stg_new_* 读数）。
+// 叠加到前置 32 块预热时自动按 g_seg_nstg 增量补齐（32→96），单跑则 0→96；遵守 VK_EXT_memory_budget 1/3 余量守卫与 OOM 即停熔断。
+#ifdef S2A_STG_HEADROOM_TEST
+static int g_stg_hr_bud_override;
+static uint64_t g_stg_hr_bud_use, g_stg_hr_bud_total;
+static int g_stg_hr_fail_after = -1;
+void nvn_vk_dbg_stg_headroom_budget_override(int active, uint64_t use, uint64_t bud) {
+    g_stg_hr_bud_override = active != 0;
+    g_stg_hr_bud_use = use;
+    g_stg_hr_bud_total = bud;
+}
+void nvn_vk_dbg_stg_headroom_fail_after(int n) { g_stg_hr_fail_after = n; }
+static int stg_headroom_budget_query(uint64_t *use, uint64_t *bud) {
+    if (g_stg_hr_bud_override) { *use = g_stg_hr_bud_use; *bud = g_stg_hr_bud_total; return 1; }
+    return nvn_gpu_memory_budget(use, bud);
+}
+#else
+static int stg_headroom_budget_query(uint64_t *use, uint64_t *bud) { return nvn_gpu_memory_budget(use, bud); }
+#endif
+
+static void stg_headroom_prewarm(void) {
+    if (!g_open || !seg_reuse_on()) return;
+    if (!nvn_plat_flag("nvk_bind_dq_headroom", 1) || !nvn_plat_flag("nvk_stg_pretouch", 1)) return;
+    const uint32_t want = SEG_PREWARM_STG_HEADROOM_N <= SEGPOOL_STG_BIG_N ? SEG_PREWARM_STG_HEADROOM_N : SEGPOOL_STG_BIG_N;
+    pthread_mutex_lock(&g_seg_mu);
+    const uint32_t cur = g_seg_closed ? want : g_seg_nstg;
+    pthread_mutex_unlock(&g_seg_mu);
+    if (cur >= want) {
+        pthread_mutex_lock(&g_seg_mu); g_seg_stg_prewarm_n = g_seg_nstg; pthread_mutex_unlock(&g_seg_mu);
+        return;
+    }
+    uint32_t need = want - cur;
+    uint64_t use = 0, bud = 0;
+    if (stg_headroom_budget_query(&use, &bud) && bud > use) {
+        const uint64_t avail = bud - use;
+        const uint64_t need_bytes = (uint64_t)need * VK_ARENA_MIN;
+        if (avail < need_bytes * 3ull) {
+            const uint64_t cap_n = (avail / 3ull) / VK_ARENA_MIN;
+            if (cap_n < need) need = (uint32_t)cap_n;
+        }
+    }
+    uint32_t made = 0;
+    for (uint32_t i = 0; i < need; i++) {
+#ifdef S2A_STG_HEADROOM_TEST
+        if (g_stg_hr_fail_after >= 0 && (int)made >= g_stg_hr_fail_after) break;
+#endif
+        nvn_gpu_err e = {0};
+        nvn_gpu_buf b = NULL;
+        if (!nvn_gpu_ok(buf_create_impl(VK_ARENA_MIN, NVN_GPU_MEM_SHARED, NULL, stg_cached_policy(), &b, &e)) || !b || !b->mapped) {
+            if (b) nvn_gpu_buf_release(b, NULL, NULL);
+            break;
+        }
+        volatile uint8_t *p = b->mapped;
+        for (uint64_t o = 0; o < b->bytes; o += 4096) p[o] = 0;   // 逐 4 KiB 页轻触 1 字节，提前落物理页
+        int stored = 0;
+        pthread_mutex_lock(&g_seg_mu);
+        if (!g_seg_closed && g_seg_nstg < SEGPOOL_STG_BIG_N) {
+            g_seg_stg[g_seg_nstg++] = b;
+            stored = 1;
+        }
+        pthread_mutex_unlock(&g_seg_mu);
+        if (!stored) { nvn_gpu_buf_release(b, NULL, NULL); break; }
+        made++;
+    }
+    pthread_mutex_lock(&g_seg_mu);
+    g_seg_stg_prewarm_n = cur + made;
+    const uint32_t now_n = g_seg_nstg;
+    pthread_mutex_unlock(&g_seg_mu);
+    {
+        char m[192];
+        snprintf(m, sizeof m, "暂存余量预触：目标 %u 块（%u MiB），已有 %u 块，补建 %u 块，池内 %u 块（%.1f MiB）",
+                 want, (want * (unsigned)VK_ARENA_MIN) >> 20, cur, made, now_n, (double)now_n * (double)VK_ARENA_MIN / (1024.0 * 1024.0));
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", m);
+    }
+}
 static void copy_buf_tex_impl(nvn_gpu_cmd ch, nvn_gpu_buf bh, uint64_t off, uint64_t row_bytes, uint64_t image_bytes,
                               nvn_gpu_tex th, uint32_t level, uint32_t layer, const NVNcopyRegion *r, int face, int source_ready) {
     const int depth_f32 = face == COPY_FACE_DEPTH_F32, stencil = face == COPY_FACE_STENCIL;
@@ -13157,6 +13244,61 @@ void nvn_vk_dbg_xfer_batch_stat(uint64_t out[5], int reset) {
                            : __atomic_load_n(&g_xb_stat[i], __ATOMIC_RELAXED);
         if (out) out[i] = v;
     }
+}
+
+// Step 2D10-B1：长帧绑定/DQ 伴随行出口（rp_present.c 弱链接；仅 nvk_hitch_log=1 时在帧边界调用）
+// format=0：取走并清零本帧全部增量；format=1：格式化输出「长帧绑定DQ：...」并返回写入长度。
+int nvn_gpu_hitch_dq_take(char *out, size_t cap, uint64_t ubf_steal_n, uint64_t ubf_steal_b, int format);
+int nvn_gpu_hitch_dq_take(char *out, size_t cap, uint64_t ubf_steal_n, uint64_t ubf_steal_b, int format) {
+    const uint64_t stg_miss = atomic_exchange_explicit(&g_stg_fr_miss_n, 0, memory_order_relaxed);
+    const uint64_t stg_bytes = atomic_exchange_explicit(&g_stg_fr_new_bytes, 0, memory_order_relaxed);
+    uint64_t rw_ns = 0, rw_n = 0, dw_ns = 0, dw_n = 0;
+    uint64_t op_ns[OP_N], op_cnt[OP_N];
+    dq_hitch_take(&rw_ns, &rw_n, &dw_ns, &dw_n, op_ns, op_cnt);
+    if (!format || !out || !cap) return 0;
+    uint64_t rec_ns = 0;
+    int top[3] = { -1, -1, -1 };
+    for (int i = 0; i < OP_N; i++) {
+        rec_ns += op_ns[i];
+        if (!op_ns[i] && !op_cnt[i]) continue;
+        for (int k = 0; k < 3; k++) {
+            if (top[k] < 0 || op_ns[i] > op_ns[top[k]] ||
+                (op_ns[i] == op_ns[top[k]] && op_cnt[i] > op_cnt[top[k]])) {
+                for (int j = 2; j > k; j--) top[j] = top[j - 1];
+                top[k] = i;
+                break;
+            }
+        }
+    }
+    int n = snprintf(out, cap,
+                     "长帧绑定DQ：stg_miss=%llu(%lluKiB) ubf_steal=%llu(%lluKiB) dq_ring_wait=%.2fms(%llu) dq_drain=%.2fms(%llu) dq_rec=%.2fms top3=[",
+                     (unsigned long long)stg_miss, (unsigned long long)(stg_bytes >> 10),
+                     (unsigned long long)ubf_steal_n, (unsigned long long)(ubf_steal_b >> 10),
+                     (double)rw_ns / 1e6, (unsigned long long)rw_n,
+                     (double)dw_ns / 1e6, (unsigned long long)dw_n,
+                     (double)rec_ns / 1e6);
+    if (n < 0) return 0;
+    size_t pos = (size_t)n < cap ? (size_t)n : cap - 1;
+    int wrote = 0;
+    for (int k = 0; k < 3 && top[k] >= 0 && pos + 1 < cap; k++) {
+        const int op = top[k];
+        const int r = snprintf(out + pos, cap - pos, "%s%s=%.2fms/%llu",
+                               wrote ? ", " : "", g_dq_names[op],
+                               (double)op_ns[op] / 1e6, (unsigned long long)op_cnt[op]);
+        if (r > 0) pos += (size_t)r < cap - pos ? (size_t)r : cap - pos - 1;
+        wrote++;
+    }
+    if (pos + 1 < cap) { out[pos++] = ']'; out[pos] = '\0'; }
+    return (int)pos;
+}
+
+void nvn_vk_dbg_stg_headroom_state(uint32_t out[2]);
+void nvn_vk_dbg_stg_headroom_state(uint32_t out[2]) {
+    if (!out) return;
+    pthread_mutex_lock(&g_seg_mu);
+    out[0] = g_seg_stg_prewarm_n;
+    out[1] = g_seg_nstg;
+    pthread_mutex_unlock(&g_seg_mu);
 }
 
 // 测试钩子（C207）：直接开 / 关诊断计时（nvk_diag 的 GPUTIME 位 的效果，g_draw_tm），并把逐笔读数的周期改成 draw_log_ns 纳秒（0 = 还原 5 秒）。只给测试用。

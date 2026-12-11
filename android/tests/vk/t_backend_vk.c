@@ -9271,7 +9271,10 @@ static void stg_round(nvn_gpu_buf scratch, int n, uint64_t bytes0, uint64_t step
 }
 static void c202_arm(int std_flag, const char *tag) {
     g_stg_std_flag = std_flag;
-    if (!open_backend_without_tex_upload_pool()) { g_stg_std_flag = -1; return; }
+    g_stg_pretouch_off = 1;
+    const int opened = open_backend_without_tex_upload_pool();
+    g_stg_pretouch_off = 0;
+    if (!opened) { g_stg_std_flag = -1; return; }
     nvn_gpu_buf scratch = make_buf(64, NVN_GPU_MEM_SHARED, NULL);
     uint32_t fence = 1; struct stg_stats s, p;
     int std_on = std_flag != 0;   // 缺省档（-1）与显式 1 都是「只留标准块」
@@ -9362,7 +9365,9 @@ static void c210_wait_returned(uint64_t target, const char *what) {
 static void c210_arm(int batch_on) {
     enum { DST = 24 << 20, A1N = 6292456, A1O = 12, A2N = 100, A2O = 6300000, B1N = 100000, B1O = 7000000, B2N = 300000, B2O = 7200000 };
     g_xfer_batch_off = !batch_on;
+    g_stg_pretouch_off = 1;
     const int opened = open_backend();
+    g_stg_pretouch_off = 0;
     g_xfer_batch_off = 0;
     CHECK(opened, "C210 开会话：batch=%d", batch_on);
     if (!opened) return;
