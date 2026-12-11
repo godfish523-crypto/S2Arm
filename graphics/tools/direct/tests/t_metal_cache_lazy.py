@@ -16,7 +16,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[4]
 source = (ROOT / 'graphics/tools/direct/dsh/batch/Build.cs').read_text(encoding='utf-8')
-signature = '    public static byte[] Compile(string target, string msl, string name, out string key)'
+signature = '    public static byte[] Compile(string target, string msl, string name, out string key, bool batch = false)'
 assert source.count(signature) == 1, 'Metal.Compile signature must be unique'
 start = source.index(signature)
 brace = source.index('{', start)
@@ -84,6 +84,8 @@ static class Metal {
     // 手机编译路数（MetalBackend.cs PhoneLanes）：本测走桌面路径，FixedLanes 恒 false，编译服务被杀的重试分支不进
     static readonly bool FixedLanes = false;
     static class PhoneLanes { public static bool IsServiceKilled(string m) => false; public static void Killed(string m) {} }
+    // metal 内存记账（Build.cs Metal.TakeBudget / GiveBudget，单键超封顶按源码大小记）：本测只测缓存，单线程不会超预算，换成空操作
+    static long TakeBudget(long bytes, bool batch) => 0; static void GiveBudget(long t) {}
 __METHOD__
 }
 static class TestProgram {

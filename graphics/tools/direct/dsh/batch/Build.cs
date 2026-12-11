@@ -595,7 +595,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
             var src = Unity.Src(ks.Select(k => (Dg(k), Text(k))), out int shared); Count("unity main0_u shared", shared);
             var at = new Dictionary<string, string>();
             foreach (var (t, sd) in tg)
-                try { sd.Put(name + ".metallib", Metal.Compile(t, src, name, out var mk)); at[t] = mk; }
+                try { sd.Put(name + ".metallib", Metal.Compile(t, src, name, out var mk, batch: ks.Count > 1)); at[t] = mk; }
                 catch (CompileError e)
                 {
                     Say($"[unity] batch {name} ({ks.Count} keys, {src.Length / 1024} KB) {t} {(e is CompileTimeout ? "timed out" : "failed")}, building key by key next: {Trunc(e.Message, 160)}");
@@ -635,7 +635,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         {
             var src = Unity.Src(kk.Select(k => (Dg(k), vinSrc[k])), out _);
             var libs = new Dictionary<string, byte[]>(); var at = new Dictionary<string, string>(); var vn = Unity.VinFile(Dg(kk[0]), kk.Count)[..^6];
-            foreach (var (t, _) in tg) try { libs[t] = Metal.Compile(t, src, vn, out var mk); at[t] = mk; } catch (CompileError e) { return $"{t}: {Trunc(e.Message, 160)}"; }
+            foreach (var (t, _) in tg) try { libs[t] = Metal.Compile(t, src, vn, out var mk, batch: kk.Count > 1); at[t] = mk; } catch (CompileError e) { return $"{t}: {Trunc(e.Message, 160)}"; }
             foreach (var (t, sd) in tg) foreach (var k in kk) foreach (var m in Group(k)) sd.Put(m + "_bv.metallib", libs[t]);
             Unity.ReuseIndex.Record("v", vn, at, Metal.IdentHex, kk.Select(k => (Dg(k) + "_" + Unity.Sha256Hex(vinSrc[k])[..16], Dg(k), vinSrc[k])).ToList());
             return null;
@@ -908,13 +908,15 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
     //   原先 Windows 也按 Mac 的数算，32 线程机器空闲 2.5 GB 时只开 1 路
     //   Linux 256 / 160（12-10 实测 Darling 里 Apple metal 编批库段 1503 个进程 VmHWM max 196、p90 120，同 oneclick_win.py LINUX_METAL_PEAK_MB）
     internal static readonly int MetalPeakMb = OperatingSystem.IsWindows() ? 128 : 256, MetalP90Mb = OperatingSystem.IsWindows() ? 96 : OperatingSystem.IsLinux() ? 160 : 128;   // 平台例外：Windows metal.exe、Linux（Darling）与 Mac 编译器内存不同
-    static int LiveLanes(string phase)
+    internal static int LiveLanes(string phase)
     {
         static int Env(string n, int d) => int.TryParse(Environment.GetEnvironmentVariable(n), out var v) && v > 0 ? v : d;
         if (Metal.FixedLanes) return Metal.PhoneLanes.Lanes;   // 手机：路数由 Metal.PhoneLanes 控制器按余量调（Widen 不另放宽）
         long avail = AvailMb();
-        if (avail <= 0) return NJ;
         int jobs = Env("S2A_JOBS", Environment.ProcessorCount), peak = Env("S2A_DIRECT_METAL_PEAK_MB", MetalPeakMb), p90 = Env("S2A_DIRECT_METAL_P90_MB", MetalP90Mb);
+        // metal 内存预算（Metal.MemBudget）：此刻空闲的一半，同路数公式的口径；读不到空闲内存时按 -j 反推（峰值 + (J − 1) × p90，同 tools/cores.sh）
+        Metal.SetBudget(avail > 0 ? avail / 2 : peak + (long)(NJ - 1) * p90);
+        if (avail <= 0) return NJ;
         // 可以收窄到 -j 以下（D-CMAE，Windows 15 GB 王国之泪：-j 是开工那一刻按空闲内存定的 12 路，出到后段主进程已很大，照开 12 路 metal，
         //   提交内存用尽，连解压一块缓存都申请不到、出库失败）；至少 1 路
         int lanes = (int)Math.Max(1, Math.Min(jobs, 1 + Math.Max(0, avail / 2 - peak) / p90));
@@ -1003,7 +1005,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
             long v0 = Stopwatch.GetTimestamp(); var src = Unity.VarSrc(ks.Select(k => (k, vs[k]))); Interlocked.Add(ref VbTicks, Stopwatch.GetTimestamp() - v0);
             string lib = ks[0] + sfx + ".metallib";
             var sides = new List<(string T, Side Sd)>(); if (!NoMac) sides.Add(("mac", MAC)); if (IosLib) sides.Add(("ios", IOS));
-            try { foreach (var (t, sd) in sides) sd.Put(lib, Metal.Compile(t, src, tag + Unity.Dg(src))); }
+            try { foreach (var (t, sd) in sides) sd.Put(lib, Metal.Compile(t, src, tag + Unity.Dg(src), batch: ks.Count > 1)); }
             catch (Exception e) when (e is CompileError || e is CompileTimeout) { foreach (var (_, sd) in sides) sd.Drop(lib); return false; }
             foreach (var (_, sd) in sides) foreach (var k in ks.Skip(1)) sd.Alias(lib, k + sfx + ".metallib");
             Count(tag + " batched keys", ks.Count);
@@ -1340,6 +1342,41 @@ static partial class Metal
 {
     static readonly Dictionary<string, (IMetalBackend B, byte[] Ident)> T = new();   // 目标 → 编法（Mac / Windows 子进程 / 手机回调）+ 缓存身份
     static string Work; static SemaphoreSlim Gate; static int Cap;
+    // ---- metal 内存预算（12-10）：单键超封顶的那一支按源码大小估内存 ----
+    //   路数（Gate）是按「metal 峰值 + 每路 p90」从空闲内存反推的，前提是每个 metal 进程的内存都在峰值以内：编批库每批源码封顶 DMSH_UNITY_BATCH_MB（0.5 MB），
+    //   重量下来 1508 个进程最大 103–189 MB。但一支键自己就超过封顶时只能单独成一批（变体也是逐键编），它的内存跟着源码走：
+    //   12-10 Mac 实机实测一款动作冒险大作的三支大键，iOS 同一套参数单独编：9.3 MB 源码 maxrss 1754 MB、3.0 MB 1160 MB、3.5 MB 345 MB，
+    //   最坏每 MB 源码约 580 MB，是常数峰值的 6–7 倍，几支同时编就把按常数开出来的路数压爆（Windows 4 GB 时 13 路）。
+    //   所以同时在编的 metal 进程再按内存记账：预算 = 此刻空闲的一半（同路数公式，Build.LiveLanes 每段开头设；段内放宽一路加一份 p90；
+    //   段外按 -j 反推）；普通的一路记 p90，「不是多键合批、源码超过封顶」的一支记 max(峰值, 源码 MB × 每 MB 估值)（S2A_DIRECT_METAL_KEY_MB_PER_MB，缺省 600，
+    //   取实测最坏斜率向上取整）。超了就等别的编完再开；在编的为 0 时总放一支（再大也编，只是独占）。没有超封顶的键时，普通各路合计 ≤ 预算，行为不变。
+    //   这样同时在编的大键至多 min(路数, 预算 ÷ 估值) 支。手机（FixedLanes）路数由 PhoneLanes 按实时余量调，不走这里
+    static readonly object BudMu = new(); static long BudMb, UsedMb, PeakUsedMb; static int BigKeys, BigWaits, BigMaxRun, BigRun;
+    static long KeyCap = -1;
+    static int EnvI(string n, int d) => int.TryParse(Environment.GetEnvironmentVariable(n), out var v) && v > 0 ? v : d;
+    internal static void SetBudget(long mb) { lock (BudMu) { BudMb = Math.Max(1, mb); Monitor.PulseAll(BudMu); } }
+    /// <summary>这一支 metal 进程按多少 MB 记账：不是多键合批、源码超过编批库封顶的 → max(峰值, 源码 MB × 每 MB 估值)；其余 → 每路 p90</summary>
+    internal static long WeightMb(long bytes, bool batch)
+    {
+        if (KeyCap < 0) KeyCap = Unity.VinBatchMax(Environment.GetEnvironmentVariable("DMSH_UNITY_BATCH_MB") ?? "0.5");
+        int peak = EnvI("S2A_DIRECT_METAL_PEAK_MB", Build.MetalPeakMb), p90 = EnvI("S2A_DIRECT_METAL_P90_MB", Build.MetalP90Mb), per = EnvI("S2A_DIRECT_METAL_KEY_MB_PER_MB", 600);
+        if (batch || KeyCap <= 0 || bytes <= KeyCap) return p90;
+        return Math.Max(peak, (long)Math.Ceiling(bytes / 1048576.0 * per));
+    }
+    static long TakeBudget(long bytes, bool batch)
+    {
+        if (FixedLanes) return 0;
+        long w = WeightMb(bytes, batch); bool big = !batch && KeyCap > 0 && bytes > KeyCap;
+        lock (BudMu)
+        {
+            bool waited = false;
+            while (UsedMb > 0 && UsedMb + w > BudMb) { waited = true; Monitor.Wait(BudMu); }
+            UsedMb += w; PeakUsedMb = Math.Max(PeakUsedMb, UsedMb);
+            if (big) { BigKeys++; if (waited) BigWaits++; BigRun++; BigMaxRun = Math.Max(BigMaxRun, BigRun); }
+        }
+        return big ? -w : w;   // 负 = 大键（还的时候减 BigRun）
+    }
+    static void GiveBudget(long t) { if (t == 0) return; lock (BudMu) { UsedMb -= Math.Abs(t); if (t < 0) BigRun--; Monitor.PulseAll(BudMu); } }
     internal static int Cur;   // 当前放宽到的路数（Widen 期间；0 = 没放宽）：Build.Jobs 报给界面的「目标 / 任务池」
     static readonly ConcurrentDictionary<string, long> St = new();
     static readonly ConcurrentBag<(double S, string Target, int Bytes)> Times = new();
@@ -1348,6 +1385,7 @@ static partial class Metal
     public static string Init((string[] Cmd, string Rec, string Sdk)? mac, (string[] Cmd, string Rec, string Sdk)? ios, string work, int jobs)
     {
         Work = work; Gate = new SemaphoreSlim(jobs); Cap = jobs;
+        SetBudget(EnvI("S2A_DIRECT_METAL_PEAK_MB", Build.MetalPeakMb) + (long)(jobs - 1) * EnvI("S2A_DIRECT_METAL_P90_MB", Build.MetalP90Mb));   // 段外按 -j 反推（各段开头 LiveLanes 按空闲内存重设）
         foreach (var (name, t) in new[] { ("mac", mac), ("ios", ios) })
             if (t is { } v)
             {
@@ -1498,7 +1536,7 @@ static partial class Metal
                 long avail = Build.AvailMb();
                 if (avail <= 0 || avail / 2 < peak + 2L * p90) return;
                 if (held > 0) held--; else extra++;   // 收窄过的先还扣住的闸位
-                grown++; Cur = Cap + extra - held; Gate.Release(1);
+                grown++; Cur = Cap + extra - held; lock (BudMu) { BudMb += p90; Monitor.PulseAll(BudMu); } Gate.Release(1);
             }
         }
         public void Dispose()
@@ -1507,9 +1545,10 @@ static partial class Metal
             if (g > 0) Build.Say($"{phase}：段内按此刻空闲内存又放宽 {g} 路，最多 {Cap + n - h} 路");
             if (h > 0) Gate.Release(h);
             for (int i = 0; i < n; i++) Gate.Wait(); Cur = 0;
+            SetBudget(EnvI("S2A_DIRECT_METAL_PEAK_MB", Build.MetalPeakMb) + (long)(Cap - 1) * EnvI("S2A_DIRECT_METAL_P90_MB", Build.MetalP90Mb));   // 段外回到按 -j 反推
         }
     }
-    public static byte[] Compile(string target, string msl, string name) => Compile(target, msl, name, out _);
+    public static byte[] Compile(string target, string msl, string name, bool batch = false) => Compile(target, msl, name, out _, batch);
     /// <summary>编译身份（编译约定 + 编译器版本）的十六进制：批成员索引按它分键，换编译器不拿旧库</summary>
     public static string IdentHex(string target) => Convert.ToHexString(T[target].Ident).ToLowerInvariant()[..16];
     /// <summary>取缓存仓里一份库（批成员索引给的键）；没有 → null。命中记作复用。
@@ -1534,7 +1573,8 @@ static partial class Metal
         File.WriteAllBytes(tmp, src); File.Move(tmp, p, true);   // 先临时文件再改名：同一份库两路同时存，谁后到都是同样字节
     }
     // key：这份库在缓存仓里的键（命中或新写入的那个）。缓存寻址、并发闸、入仓留在这里，「怎么编」交给后端（MetalBackend.cs）
-    public static byte[] Compile(string target, string msl, string name, out string key)
+    // batch：多键合编的一批（批里每支都在封顶以内，按 p90 记账）；单支 / 一支成批的按源码大小记账（见 WeightMb）
+    public static byte[] Compile(string target, string msl, string name, out string key, bool batch = false)
     {
         var (b, ident) = T[target];
         if (DFailed) throw new DFailError(DFailWhy ?? "D 路已失效（宿主回调返回 2）");   // 一次出包里 D 坏了：后面每支的判定都一样，不再进宿主、不再落盘
@@ -1549,7 +1589,7 @@ static partial class Metal
         key = kSrc; var hit = Store.Get(kSrc);
         if (hit == null) { kNamed = Key(Encoding.UTF8.GetBytes("\0" + name + "\0")); key = kNamed; hit = Store.Get(kNamed); }
         if (hit != null) { St.AddOrUpdate(target + " reused", 1, (_, v) => v + 1); KeepSrc(target, hit["lib"], src); return hit["lib"]; }   // 命中：键含源码摘要，src 就是这份库的源码
-        Gate.Wait();
+        Gate.Wait(); long bud = TakeBudget(src.Length, batch);
         var sw = Stopwatch.StartNew();
         try
         {
@@ -1569,7 +1609,7 @@ static partial class Metal
             St.AddOrUpdate(target + " compiled", 1, (_, v) => v + 1); Times.Add((sw.Elapsed.TotalSeconds, target, src.Length));
             return data;
         }
-        finally { Gate.Release(); }
+        finally { GiveBudget(bud); Gate.Release(); }
     }
     // 编不过的一句（出库清单 / 普查「直连编不过」列读它，截 160 字）：编译器的 error 行，去掉临时目录路径只留「文件名:行:列: error: …」；没有 error 行回 null（用整串）。
     //   11-02：原先命令行在前，160 字被 xcrun 参数占满，究极4 315 支编不过一支原文都没留下
@@ -1668,6 +1708,25 @@ static partial class Metal
         }
         catch (InvalidOperationException e) { Console.WriteLine("stop: " + e.Message); return 2; }
     }
+    /// <summary>单测入口（graphics/tools/direct/tests/t_metal_key_lanes.py）：--metal-lanes &lt;工作区&gt; &lt;支数&gt; &lt;每支源码字节&gt;。走真实的 Init → LiveLanes → Widen → 并发 Compile，
+    ///   路数 / 预算按环境（S2A_MEM_AVAIL_MB、S2A_JOBS、峰值 / p90）算；各支源码不同（不命中缓存），编译器由测试放在 PATH 前面的假 xcrun 记同时在编的个数</summary>
+    internal static int LanesCli(string[] a)
+    {
+        Store.Open(Path.Combine(a[0], "store"));
+        if (Init((Build.MacMetal, Build.MacRecord, "macosx"), null, a[0], 1) is { } broken) { Console.WriteLine("stop: " + broken); return 2; }
+        int n = int.Parse(a[1]); long bytes = long.Parse(a[2]);
+        int lanes = Build.LiveLanes("模拟"); long bud;
+        using (Widen(lanes, "模拟"))
+        {
+            lock (BudMu) bud = BudMb;
+            Parallel.For(0, n, new ParallelOptions { MaxDegreeOfParallelism = n }, i =>
+            {
+                string head = $"// k{i}\n"; Compile("mac", head + new string('x', (int)Math.Max(0, bytes - head.Length)), "k" + i);
+            });
+        }
+        Console.WriteLine($"lanes {lanes} budget {bud} weight {WeightMb(bytes, false)}"); Console.WriteLine(Summary());
+        return 0;
+    }
     static string EnvProblem()
     {
         try { _ = Directory.GetCurrentDirectory(); } catch (Exception e) { return $"当前工作目录已不存在（{e.Message}）"; }
@@ -1692,7 +1751,8 @@ static partial class Metal
         var parts = T.Keys.Select(t => $"{t} {St.GetValueOrDefault(t + " reused")} reused, {St.GetValueOrDefault(t + " compiled")} compiled, {St.GetValueOrDefault(t + " failed")} failed" + (St.GetValueOrDefault(t + " retried") > 0 ? $", {St[t + " retried"]} retried" : ""));
         var ts = Times.Select(x => x.S).OrderBy(x => x).ToList();
         var dist = ts.Count == 0 ? "" : $"; compile seconds: {ts.Count} compiles, sum {ts.Sum():F0} s, p50 {ts[ts.Count / 2]:F1} / p90 {ts[(int)(ts.Count * 0.9)]:F1} / max {ts[^1]:F1}";
-        return "Metal cache: " + string.Join("; ", parts) + dist;
+        string big; lock (BudMu) big = BigKeys == 0 ? "" : $"; oversized single keys {BigKeys} (memory by source size, at most {BigMaxRun} at once, waited {BigWaits}; metal memory peak {PeakUsedMb} of {BudMb} MB)";
+        return "Metal cache: " + string.Join("; ", parts) + dist + big;
     }
 }
 
