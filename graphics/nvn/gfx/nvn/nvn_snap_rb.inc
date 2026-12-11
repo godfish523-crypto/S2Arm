@@ -153,6 +153,7 @@ static int fr_dump_gpu_rb(const char *path, uint64_t *bytes, int *skipped) {
     pthread_mutex_lock(&g_smu);
     for (uint32_t i = 0; i < g_by_serial.cap; i++) if (nvn_hm_val_at(&g_by_serial, i)) { uint64_t s; memcpy(&s, nvn_hm_key_at_c(&g_by_serial, i), 8); [sers addObject:@(s)]; [objs addObject:(__bridge id)nvn_hm_val_at(&g_by_serial, i)]; }
     pthread_mutex_unlock(&g_smu);
+    if (g_snap_gpu_pick) snap_gpu_pick(objs, sers, g_snap_gpu_pick == 1);   // 同 fr_dump_gpu：即时存档只存读档会写回的（nvn_snap_gpu.inc，#3016）
     size_t n = objs.count; fr_rb *v = calloc(n + 1, sizeof *v); int m = 0; *bytes = 0; *skipped = 0;
     if (!v) { fclose(f); return -1; }
     for (size_t k = 0; k < n; k++) {
