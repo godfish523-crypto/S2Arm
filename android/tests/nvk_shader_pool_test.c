@@ -358,7 +358,7 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, n
         }
 #endif
         shader_load_count++; gs_loads[s->stage]++; gs_blob_bytes[s->stage] = s->bytes;
-        *o = (nvn_gpu_shader)(uintptr_t)(fixture_libpack_prepare ? shader_load_count : s->stage + 1);
+        *o = (nvn_gpu_shader)(uintptr_t)(fixture_libpack_prepare ? shader_load_count : (int)s->stage + 1);
         return (nvn_gpu_rc){NVN_GPU_OK};
     }
     if (fake_array_count) { *o = (nvn_gpu_shader)(uintptr_t)1; return (nvn_gpu_rc){NVN_GPU_OK}; }
