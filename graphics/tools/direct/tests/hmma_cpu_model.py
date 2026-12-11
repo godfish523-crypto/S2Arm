@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
-# 门禁间接：hmma_equivalence.py 用它给 HMMA 读回逐位对拍（不跑被测着色器，按 PTX 规格独立算）
+# 门禁间接：graphics/tools/direct/tests/hmma_equivalence.py 用它给 HMMA 读回逐位对拍（不跑被测着色器，按 PTX 规格独立算）
 # CPU 参照（不跑被测实现）：PTX mma.m16n8k16 f16 片段布局 + 逐项 FP32 FMA（按 k 0..15 顺序）+ 最后 RNE 打包 FP16
 import math, struct
 from fractions import Fraction
