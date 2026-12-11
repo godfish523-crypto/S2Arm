@@ -336,14 +336,18 @@ static void c_unbounded(void) {
     session_end(); CASE_END("unsafe 上限 0（不设限）：一直等到建好再画");
 }
 
+// 可跳（期望 2 笔）：闸一直扣着，这笔必等满单项上限后跳过，放闸交 session_end。原先也定时 80 ms 放闸，
+//   赌「20 ms 的单项等待一定在 80 ms 前回来」：负载高时定时等待被调度拖过 80 ms，闸已放、后台建好，这笔就画了（12-11 main 42c8e2adf 门禁红 draws=3、复跑绿）。
+//   不可跳（期望 3 笔）：要等到建好再画，80 ms 定时放闸与单项上限无关，保持
 static void c_reflect(int proof, int expected_draws) {
     CASE_BEGIN(); session_begin();
     steady_target();
     const int k = bg_entered(); gate_hold(k);
-    struct rel r = {k, 80}; pthread_t t = release_after(&r);
+    struct rel r = {k, 80}; pthread_t t; memset(&t, 0, sizeof t); const int timed = expected_draws == 3;
+    if (timed) t = release_after(&r);
     const int pts[] = {0};
     run_frame(3, F_CLEAR | F_SSBO | proof, pts, 1);
-    pthread_join(t, NULL);
+    if (timed) pthread_join(t, NULL);
     CHECK(g_gdraws == expected_draws && g_bad_draw == 0);
     printf("首用反射：override=%d proof=%d draws=%d expected=%d\n", g_reflect_override, proof, g_gdraws, expected_draws);
     session_end(); CASE_END("首用反射实际判决");
