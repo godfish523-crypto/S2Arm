@@ -204,11 +204,10 @@ def game_tables(root, work, repo=REPO):
     key = (main.resolve(), os.path.abspath(work), os.path.abspath(repo))
     if key not in _GAME_TABLES:
         pid = ''
-        if npdm.is_file():
-            raw = npdm.read_bytes()
-            aci = struct.unpack_from('<I', raw, 0x70)[0]
-            if raw[aci:aci + 4] == b'ACI0':
-                pid = f'{struct.unpack_from("<Q", raw, aci + 0x10)[0]:016X}'
+        raw = npdm.read_bytes() if npdm.is_file() else b''
+        aci = struct.unpack_from('<I', raw, 0x70)[0] if len(raw) >= 0x74 else -1
+        if 0 <= aci and len(raw) >= aci + 0x18 and raw[aci:aci + 4] == b'ACI0':   # 头不全 / 不是 NPDM（合成夹具）：没有程序号，只认精确表
+            pid = f'{struct.unpack_from("<Q", raw, aci + 0x10)[0]:016X}'
         if os.path.join(REPO, 'pack') not in sys.path:
             sys.path.insert(0, os.path.join(REPO, 'pack'))
         import fn_match
