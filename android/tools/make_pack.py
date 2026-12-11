@@ -208,9 +208,9 @@ def game_tables(root, work, repo=REPO):
         aci = struct.unpack_from('<I', raw, 0x70)[0] if len(raw) >= 0x74 else -1
         if 0 <= aci and len(raw) >= aci + 0x18 and raw[aci:aci + 4] == b'ACI0':   # 头不全 / 不是 NPDM（合成夹具）：没有程序号，只认精确表
             pid = f'{struct.unpack_from("<Q", raw, aci + 0x10)[0]:016X}'
-        if os.path.join(REPO, 'pack') not in sys.path:
-            sys.path.insert(0, os.path.join(REPO, 'pack'))
-        import fn_match
+        # 按文件路径载入（同 pack/jobs/rewrite_refresh.py _fn_match）：不把 pack/ 放进 sys.path，那里的 pack.py 会顶替 pack 包、后面 import pack.orch 失败
+        spec = importlib.util.spec_from_file_location('s2a_fn_match', os.path.join(REPO, 'pack', 'fn_match.py'))
+        fn_match = importlib.util.module_from_spec(spec); spec.loader.exec_module(fn_match)
         try:
             fix, fps, log = fn_match.tables(pid, main, Path(work) / 'fn_match', repo)
         except fn_match.MatchError as error:
