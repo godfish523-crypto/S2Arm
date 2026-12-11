@@ -77,7 +77,7 @@ static int g_flag_gland;   // 用例设：开关 nvk_tex_gpu_land（产品缺省
 static int g_flag_gland_eager;   // 用例设：开关 nvk_gland_eager（主动落回；产品缺省开，这里缺省 0：按需落回各用例照原样验）
 static int g_gland_dflt = -1, g_gland_eager_dflt = -1;   // 产品代码读这两个开关时写的缺省值（核「各平台缺省开」）
 static int g_flag_linear_wb = -1, g_flag_linear_upload = -1;   // 用例设：开关 nvk_linear_wb / nvk_linear_upload（-1 = 取产品写的缺省）
-static int g_lwb_dflt = -1, g_lup_dflt = -1;                    // 产品代码读这两个开关时写的缺省值（核「各平台缺省开」）
+static int g_lwb_dflt = -1, g_lup_dflt = -1, g_bind_part_dflt = -1;                    // 产品代码读这两个开关时写的缺省值（核「各平台缺省开」）
 static int g_diag_frames;
 void s2a_direct_diag_frame(void) { g_diag_frames++; }
 #ifdef S2A_TEST_TREG_SCRUB
@@ -135,7 +135,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_pass_area")) return g_flag_pass_area < 0 ? dflt : g_flag_pass_area;
     if (!strcmp(name, "nvk_thin_clear")) return 1;   // 薄通道 b 的机制用例照开着跑（同 S2Harmony 整套环境）；安卓产品缺省 NVK_THIN_CLEAR_DEFAULT = 0 不受影响
     if (!strcmp(name, "nvk_view_memo")) { const char *e = getenv("T_VIEW_MEMO"); return e ? atoi(e) : dflt; }   // 整套用例可在取视图备忘开 / 关两档各跑一遍
-    if (!strcmp(name, "nvk_bind_part")) { const char *e = getenv("T_BIND_PART"); return e ? atoi(e) : dflt; }   // 2 = 沿用项再按原路构造一遍逐项比对
+    if (!strcmp(name, "nvk_bind_part")) { g_bind_part_dflt = dflt; const char *e = getenv("T_BIND_PART"); return e ? atoi(e) : dflt; }   // 2 = 沿用项再按原路构造一遍逐项比对
     if (!strcmp(name, "nvk_view_memo_ways")) { g_vw_dflt = dflt; const char *e = getenv("T_VIEW_WAYS"); return e ? atoi(e) : dflt; }   // 2 = 两路组相联：整套用例照跑，取到的视图与直接映射相同
     if (!strcmp(name, "nvk_view_reuse")) { g_vr_dflt = dflt; const char *e = getenv("T_VIEW_REUSE"); return e ? atoi(e) : dflt; }   // 2 = 沿用一次、按原路再取一次逐次比对：整套用例跑一遍，期望不一致 0 次
     if (!strcmp(name, "nvk_ub_fill_steal")) return g_flag_ub_steal < 0 ? dflt : g_flag_ub_steal;
@@ -10767,7 +10767,7 @@ static void t_bind_reuse(void) {   // 按脏位少发绑定：没变的阶段不
 //   每档各跑「前 k 步」的流，核最后一笔交给后端的常量内容、长度、驱动段；另核「另一条全新提交」从头发。
 void rp_bind_part_stats(uint64_t w[4]);
 static __attribute__((unused)) void t_bind_part(void) {   // 同上
-    const char *me = getenv("T_BIND_PART"); const int mode = me ? atoi(me) : 0; uint64_t st0[4], st1[4]; rp_bind_part_stats(st0);
+    const char *me = getenv("T_BIND_PART"); uint64_t st0[4], st1[4]; rp_bind_part_stats(st0);
     const uint8_t B1[6] = {0x11, 0x22, 0x22, 0x33, 0x33, 0x33}, C1[6] = {0xC1, 0xC1, 0xD1, 0xC1, 0xC1, 0xD1}; const uint32_t L2[6] = {64, 64, 64, 64, 32, 32}; const uint32_t BI[6] = {0, 0, 0, 0, 0, 5};
     for (int k = 1; k <= 7; k++) {   // 7：换存储缓冲地址（驱动段里有存储缓冲表），同时换 3 号
         pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; memset(g_pmem, 0, sizeof g_pmem); g_arena_used = 0; g_gdraws = g_resolve_rc = 0; memset(g_nfb, 0, sizeof g_nfb);
@@ -10805,6 +10805,8 @@ static __attribute__((unused)) void t_bind_part(void) {   // 同上
         memset(g_bind_calls, 0, sizeof g_bind_calls); submit1(&t); fake_complete(NVN_GPU_DONE_OK); CHECK(g_bind_calls[0] == 1 && g_fb[0][0].u.b.off >= mark && g_fb[0][1].u.b.off >= mark && g_fb[0][3].u.b.off >= mark);   // 换提交：上一段的暂存不能带过来
     }
     rp_bind_part_stats(st1);
+    // 档位与产品同源：没设 T_BIND_PART 时按产品读开关时给的缺省值（#2893 起缺省 1），不在测试里另写一份缺省
+    CHECK(g_bind_part_dflt >= 0); const int mode = me ? atoi(me) : g_bind_part_dflt;
     if (mode == 0) CHECK(st1[0] == st0[0] && st1[2] == st0[2]);
     if (mode == 1) CHECK(st1[0] - st0[0] >= 10 && st1[2] == st0[2]);   // 步 2、3 各沿用 3 项（支持块、另一块常量、驱动段），前 k 步的流各算一次
     if (mode == 2) CHECK(st1[2] - st0[2] >= 10 && st1[3] == st0[3]);   // 逐项比对：不等 0
