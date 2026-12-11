@@ -835,7 +835,8 @@ static void fail_watch_start(void) { pthread_t t; if (!pthread_create(&t, NULL, 
 // 每帧绘制数：直连层累计绘制数（nvn_be_stats）按上屏帧取差；在每帧上屏通知里更新
 void nvn_be_stats(uint64_t *passes, uint64_t *draws);
 static _Atomic uint64_t g_ap_draws, g_ap_prev, g_ap_passes, g_ap_pprev;   // 每帧渲染遍数同法（普查极速模式的第二信号，10-30）
-static void ap_draws_tick(void) { uint64_t p, d; nvn_be_stats(&p, &d); d += fe_stats().draws; atomic_store(&g_ap_draws, d - atomic_exchange(&g_ap_prev, d)); atomic_store(&g_ap_passes, p - atomic_exchange(&g_ap_pprev, p)); }
+// 前端层（GL / Vulkan 款）的遍数也加上（12-11）：原先只加绘制、不加遍，GL / Vulkan 款每帧遍数恒 0，自动玩家「遍数到场景量级」这条信号对它们不起作用（街霸 30 周年合集对战画面只有 13 次绘制、到不了 MARK）
+static void ap_draws_tick(void) { uint64_t p, d; nvn_be_stats(&p, &d); fe_t x = fe_stats(); d += x.draws; p += x.passes; atomic_store(&g_ap_draws, d - atomic_exchange(&g_ap_prev, d)); atomic_store(&g_ap_passes, p - atomic_exchange(&g_ap_pprev, p)); }
 uint32_t s2a_direct_ap_draws(void) { uint64_t d = atomic_load(&g_ap_draws); return d > UINT32_MAX ? UINT32_MAX : (uint32_t)d; }
 uint32_t s2a_direct_ap_passes(void) { uint64_t d = atomic_load(&g_ap_passes); return d > UINT32_MAX ? UINT32_MAX : (uint32_t)d; }
 // 最近一帧截图（BGRA8）：直连层只给「下一次上屏时抓一张」的异步回调（mtl_grab_next_present，只在有出图层时抓）。
