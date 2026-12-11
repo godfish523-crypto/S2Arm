@@ -51,7 +51,7 @@ static const char *pth(const char *name) { static char b[4][400]; static int k; 
 // ① 压 + 写 = fr_w_tex
 static void t_pack(void) {
     static const uint64_t sizes[] = {0, 1, 4096, 4097, FR_CHUNK, FR_CHUNK + 1, 3 * FR_CHUNK + 777, 1 << 20};
-    for (int lz4 = 0; lz4 < 2; lz4++)   // 两种压法各跑一遍（缺省 LZ4；S2A_SNAP_TEX_LZFSE=1 用 LZFSE）
+    for (int lz4 = 0; lz4 < 2; lz4++)   // 两种压法各跑一遍（产品一律 LZ4；LZFSE = 0.8.0 之前的版本存的快照，新版要读得了）
     for (unsigned q = 0; q < sizeof sizes / sizeof *sizes; q++) for (int kind = 0; kind < 3; kind++) {   // 0 压得小、1 噪声、2 只有第二块是噪声
         g_fr_tex_lz4 = lz4;
         uint64_t n = sizes[q]; uint8_t *p = malloc(n + 1); uint32_t s = 7 + (uint32_t)q;
@@ -72,7 +72,7 @@ static void t_pack(void) {
             free(back); }
         free(p);
     }
-    g_fr_tex_lz4 = -1;   // 之后各条按环境变量（缺省 LZ4）
+    g_fr_tex_lz4 = 1;   // 之后各条照产品写法（LZ4）
 }
 typedef struct { int gpu_n, gpu_sk, plain_n, plain_sk, pkg_n, pkg_gone, al; uint64_t gpu_b, plain_b, pkg_b; int batches_pkg; double t[4]; } res_t;
 static res_t run_old(const char *tag) {

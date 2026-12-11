@@ -145,12 +145,12 @@ typedef struct { uint64_t ser; uint32_t type, fmt, w, h, depth, layers, levels, 
 //   在冻结期间要 2.5 秒（大金刚 340 MB 显卡内容），分块后按核数摊开。显卡内容大片是同色 / 空白，三款实测整份 GPU 文件压到 1/20–1/30
 #include <compression.h>
 enum { FR_CHUNK = 256 << 10 };
-// 各块缺省用 LZ4 压（S2A_SNAP_TEX_LZFSE=1 照旧用 LZFSE）。即时存档的贴图是游戏停着时压的：iPad Pro 11 M4（8 GB）三份贴图文件 655 MB
+// 各块一律用 LZ4 压（12-11 维护方定只留一种写法，原先的 S2A_SNAP_TEX_LZFSE 写回开关已去掉）。即时存档的贴图是游戏停着时压的：iPad Pro 11 M4（8 GB）三份贴图文件 655 MB
 //   用 LZFSE 压 0.55 秒，占游戏停住 1.74 秒的三分之一；LZ4 压、解都快几倍，文件大一些（Mac 创の軌跡 375 MB：压 0.10 → 0.01 秒，文件 27.9 → 39.7 MB）。
-//   读的时候按每块开头认是哪种（系统压缩库的块头：LZ4 以「bv4」开头，LZFSE 以「bvx」开头），不看这个开关：两种文件都读得了，旧快照照常能恢复。
+//   读的时候按每块开头认是哪种（系统压缩库的块头：LZ4 以「bv4」开头，LZFSE 以「bvx」开头）：两种文件都读得了，0.8.0 之前存的 LZFSE 快照照常能恢复。
 //   不带这段的旧版本读到 LZ4 块会解压失败（compression_decode_buffer 按 LZFSE 解回 0）
-static int g_fr_tex_lz4 = -1;
-static compression_algorithm fr_tex_algo(void) { if (g_fr_tex_lz4 < 0) { const char *e = getenv("S2A_SNAP_TEX_LZFSE"); g_fr_tex_lz4 = !(e && *e == '1'); } return g_fr_tex_lz4 ? COMPRESSION_LZ4 : COMPRESSION_LZFSE; }
+static int g_fr_tex_lz4 = 1;   // 只给单测造「旧版存的 LZFSE 快照」用（t_nvn_snap_rb），产品没有入口改它
+static compression_algorithm fr_tex_algo(void) { return g_fr_tex_lz4 ? COMPRESSION_LZ4 : COMPRESSION_LZFSE; }
 static compression_algorithm fr_tex_algo_of(const uint8_t *c, uint64_t n) { return n >= 3 && c[0] == 'b' && c[1] == 'v' && c[2] == '4' ? COMPRESSION_LZ4 : COMPRESSION_LZFSE; }
 static int fr_w_tex(FILE *f, fr_tex_hd *hd, const void *p, uint64_t n) {
     hd->bytes = n; hd->pad = 0;
