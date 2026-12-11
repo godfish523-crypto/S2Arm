@@ -938,7 +938,7 @@ static void rec_page(const char *what, const struct shadow *s, const struct mirr
                           (unsigned long long)((s->page0 >> 12) + j * (nvn_dirty_page_size() >> 12)), (int)(m - s->m), extra);
     rp_rec_note(b);
 }
-// ---------- 改名（开关 nvk_mirror_rename，缺省开）----------
+// ---------- 改名（开关 nvk_mirror_rename，缺省关：读开关处 g_rn_on 那一行写了原因）----------
 // 同一提交里游戏改了前面绘制读过的字节：直写会改掉前面绘制的输入，原路只能录 GPU 拷贝（每组一道全屏障、切遍，12-10 MateBook 每帧约 20 段）。
 // 改名：只读绑定（顶点 / 索引 / 常量 / 间接参数，经 rp_buf_resolve_ro）解析到这样的页时，不动镜像，把游戏内存里整段绑定范围（按页取整）
 // 拷进本段的暂存片，这段之后的只读绑定凡整段落在里面的都改指暂存片；之前录的绘制照旧读镜像里的旧值。
@@ -1405,7 +1405,7 @@ void rp_buf_hold_begin(void) {
     g_exact_on = exact; g_exact_mode = mode; g_exact_unknown = 0; g_exact_direct = exact && direct;
     if (g_who_on < 0) g_who_on = nvn_plat_flag("nvk_mirror_cur_who", 0) != 0;
     // 并行录制（nvk_par_chunks > 1）时各 worker 各有自己的段：暂存片只在分出它的段里有效、改名表是全局的，这次提交整次不改名（rn_why 另拦非缺省上下文）
-    g_rn_on = nvn_plat_flag("nvk_mirror_rename", 1) != 0 && nvn_plat_flag("nvk_par_chunks", 0) <= 1;   // 缺省开（12-10：lavapipe 同步校验三臂 + 不改指负对照 + MateBook 同位截图一致、不崩、本提交已用录拷贝段数下降）
+    g_rn_on = nvn_plat_flag("nvk_mirror_rename", 0) != 0 && nvn_plat_flag("nvk_par_chunks", 0) <= 1;   // 缺省关（12-11：开着时 main 上 t_nvn_replay 的同提交绘制顺序 C1581E 与镜像 overlap / exact-grown 各档红 20 项——后面的绘制读到改名前的旧字节；根因查清前不开）
     g_rn_max = (uint64_t)nvn_plat_flag("nvk_mirror_rename_max_kb", 1024) << 10;
     if (exact) {
         g_exact_pool = rp_pool_mirror_epoch(NULL, 0);

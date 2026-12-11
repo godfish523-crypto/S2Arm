@@ -261,7 +261,7 @@ int main(int argc, char **argv) {
     // 直写证明两臂（只开 nvk_mirror_direct_exact、不开前移）：direct = gap 的布局（第 3 页按粗粒度算本提交用过，字节上不相交）→ 应直写、不切遍、不进前置段；
     //   direct-overlap = overlap 的布局（第一笔真读了第 3 页那几个字节）→ 证明不成立，照旧录拷贝切遍，第一笔必须看到旧值
     const int dx = !strcmp(arm, "direct"), dx_overlap = !strcmp(arm, "direct-overlap");
-    // 改名三臂（nvk_mirror_rename + 直写证明，同真机缺省）：都用 overlap 的布局——第一笔读了第 3 页、游戏随后改它、第三笔读新值。
+    // 改名三臂（nvk_mirror_rename 显式开 + 直写证明；真机缺省改名关）：都用 overlap 的布局——第一笔读了第 3 页、游戏随后改它、第三笔读新值。
     //   rename = 第三笔改指暂存片：不录拷贝、不切遍；第一笔仍是旧值（红），第三笔新值（绿）
     //   rename-merge = 之后一次可写口径的解析（拷一个字出来）落在改名区间：先合回镜像，拷出来的必须是新值
     //   rename-gw = 之后 GPU 写登记碰到改名区间：撤改名、置旧；第四笔再读同一段必须是新值（重同步绕开 GPU 写），GPU 写照常落地
