@@ -202,6 +202,7 @@ static uint64_t g_sub_serial;  // 第几次提交（资源按它判断「本次�
 uint64_t rp_sub_serial(void) { return g_sub_serial; }
 static uint64_t g_seg_serial;  // 第几个后端段（一次提交中途交过段就不止一个）。段里的暂存内容随段回收，按它判能不能复用
 uint64_t rp_seg_serial(void) { return g_seg_serial; }
+nvn_gpu_cmd rp_seg_cmd(void) { struct rp_rec *const R = rp_rec_cur; return g_sub ? g_cmd : NULL; }   // 当前段（暂存片从它分，随段回收）；不在提交里为 NULL
 static uint64_t g_fence;       // 最近一次提交的栅栏值
 static uint64_t g_wait_effect_fence;   // SyncWait：包括时间戳在内，所有完成回调对游戏内存的写。
 static uint64_t g_effect_fence, g_finish_prev;   // 见 nvn_be_finish_publish
@@ -776,6 +777,7 @@ static void seg_cut(int next_occ) {
     idle_account(was_idle, t_call);
     pf_add(RP_PERF_SUBS, 1);
     g_occ_base = g_occ_next; g_occ_cur = -1; g_seg_serial++;
+    rp_buf_seg_end();   // 改名的暂存片随段回收：当场作废、推解析代号（复用缓存按代号判，不看段号）
     g_occ_seg = next_occ;
     nvn_gpu_cmd_desc d = {g_occ_seg ? OCC_SLOTS : 0, "nvn submit"};
     if (!nvn_gpu_ok(nvn_gpu_cmd_begin(&d, &g_cmd, &err))) { g_cmd = NULL; red("中途交段后开新段失败：%s", err.why); }
