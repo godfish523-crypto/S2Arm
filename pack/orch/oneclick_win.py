@@ -874,7 +874,13 @@ def product(run, cur, dlib, w=None):
     for e in os.listdir(cur):
         s = cur / e
         if e in ('pkg', 'shaders'): continue
-        junction(w / e, os.path.realpath(s)) if s.is_dir() else shutil.copy2(s, w / e)
+        if s.is_dir(): junction(w / e, os.path.realpath(s))
+        elif e == 'romfs.std':
+            # RomFS 镜像（几到几十 GB、不可变）：克隆 / 硬链接，不实拷（12-10 Linux 一款写满盘）。用到才导入 pack.orch.roots：它要 graphics/ 下的 romfs_list，
+            #   本模块还被 pack/jobs/winenv.py 拿来取 Metal 工具路径（metal_exe 等），Windows 原生单测的源只同步 pack / tools 等几个目录（12-11 合入后步红）
+            from pack.orch import roots as orch_roots
+            orch_roots.copy_file(os.path.realpath(s), w / e, link_ok=True)   # RomFS 镜像（几到几十 GB、不可变）：克隆 / 硬链接，不实拷（12-10 Linux 一款写满盘）
+        else: shutil.copy2(s, w / e)
     (w / 'shaders').mkdir()
     if dlib: junction(w / 'shaders' / 'direct', dlib)
     return w

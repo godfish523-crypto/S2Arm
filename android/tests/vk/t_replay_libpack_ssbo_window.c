@@ -99,6 +99,7 @@ void rp_view_pin_begin(void) {}
 void rp_view_pin_end(void) {}
 nvn_gpu_view rp_view_by_id(int id, nvn_gpu_cmd c, tex_t *t) { (void)id; (void)c; if (t) memset(t, 0, sizeof *t); return NULL; }
 nvn_gpu_view rp_view_for(const tex_t *t, const view_t *v, nvn_gpu_cmd c) { (void)t; (void)v; (void)c; return NULL; }
+nvn_gpu_view rp_view_for_plain(const tex_t *t, const view_t *v, nvn_gpu_cmd c) { (void)t; (void)v; (void)c; return NULL; }   // rp_tensor.inc 的出口层落地视图：本夹具没有张量核网络程序，走不到
 uint32_t rp_storage_srgb_alias(uint32_t f) { (void)f; return 0; }
 nvn_gpu_view rp_view_by_id_decl(int id, uint8_t tt, uint8_t cls, int elem, nvn_gpu_cmd c, tex_t *t) { (void)id; (void)tt; (void)cls; (void)elem; (void)c; if (t) memset(t, 0, sizeof *t); return NULL; }
 nvn_gpu_view rp_view_by_ubo_handle_decl(int i, uint8_t t, uint8_t k, nvn_gpu_cmd c, tex_t *o) { return rp_view_by_id_decl(i, t, k, 0, c, o); }
@@ -474,7 +475,7 @@ static int canon_test_stopping(void *unused) { (void)unused; return 0; }
 
 static int canon_capture, canon_expect_dcc, canon_skipped_old;
 static unsigned canon_dcc, canon_depth, canon_d32f, canon_specialized, canon_remapped;
-static VkRenderPass canon_depth_pass[4];
+static VkRenderPass canon_depth_pass[8];
 static unsigned canon_depth_pass_count;
 static int canon_capture_recipes, canon_fail_rg16;
 static struct {
@@ -492,8 +493,9 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateRenderPass(VkDevice device, const 
         const VkAttachmentReference *depth = ci->pSubpasses[0].pDepthStencilAttachment;
         if (depth && depth->attachment < ci->attachmentCount &&
             ci->pAttachments[depth->attachment].format == VK_FORMAT_D32_SFLOAT) {
-            CHECK(canon_depth_pass_count < 4, "graphics Canon depth pass capture capacity");
-            if (canon_depth_pass_count < 4) canon_depth_pass[canon_depth_pass_count++] = *out;
+            const size_t capacity = sizeof canon_depth_pass / sizeof canon_depth_pass[0];
+            CHECK(canon_depth_pass_count < capacity, "graphics Canon depth pass capture capacity");
+            if (canon_depth_pass_count < capacity) canon_depth_pass[canon_depth_pass_count++] = *out;
         }
     }
     if (canon_capture_recipes && result == VK_SUCCESS && ci->subpassCount) {
@@ -670,13 +672,13 @@ static void test_gfx_canon(void) {
     canon_base_fs = VK_NULL_HANDLE;
     canon_capture = 1;
     for (int i = 0; i < count; i++) nvk_gfx_warm_build(plan, (size_t)i);
-    receipt.created = 4;
+    receipt.created = 6;
     receipt.live_bytes = receipt.saved_bytes = 32768;
     nvk_gfx_warm_finished(plan);
     canon_capture = 0;
     nvk_gfx_warm_persist(plan);
     CHECK(access(marks, F_OK) != 0, "graphics Canon no marker for uncommitted generation");
-    receipt.committed = 4;
+    receipt.committed = 6;
     receipt.epoch++;
     nvk_gfx_warm_persist(plan);
     CHECK(access(marks, F_OK) != 0, "graphics Canon rejects a replaced cache generation");
@@ -695,14 +697,14 @@ static void test_gfx_canon(void) {
     CHECK(hits == s2a_libpack_hits() && misses == s2a_libpack_misses() && rejects == s2a_libpack_rejects(),
           "graphics Canon leaves runtime library counters unchanged");
     CHECK(built == shared, "graphics Canon uses the live shared Vulkan pipeline cache (%u/%u)", shared, built);
-    CHECK(built == 4, "graphics Canon emits base and NaN guard pipelines, including fallback (got %u)", built);
-    CHECK(canon_depth == 4 && canon_d32f == 4,
-          "graphics Canon matches depth test/write/compare and D32F attachment (%u/%u of 4)", canon_depth, canon_d32f);
+    CHECK(built == 6, "graphics Canon builds the padded pair and its guard (total %u/6)", built);
+    CHECK(canon_depth == 6 && canon_d32f == 6,
+          "graphics Canon matches depth test/write/compare and D32F attachment (%u/%u of 6)", canon_depth, canon_d32f);
     printf("graphics Canon DCC=%d negative-one-to-one=%u d32f=%u zremap=%u nan_guard=%u\n",
            canon_expect_dcc, canon_dcc, canon_d32f, canon_remapped, canon_specialized);
-    CHECK(canon_dcc == (unsigned)(canon_expect_dcc ? 4 : 0), "graphics Canon depth clip control matches (%u)", canon_dcc);
-    CHECK(canon_specialized == 2, "graphics Canon needs a rewritten FS and mask specialization (%u)", canon_specialized);
-    CHECK(canon_remapped == (canon_expect_dcc ? 0u : 2u), "graphics Canon rewrites both VS variants without DCC (%u)", canon_remapped);
+    CHECK(canon_dcc == (unsigned)(canon_expect_dcc ? 6 : 0), "graphics Canon depth clip control matches (%u)", canon_dcc);
+    CHECK(canon_specialized == 3, "graphics Canon needs a rewritten FS and mask specialization (%u)", canon_specialized);
+    CHECK(canon_remapped == (canon_expect_dcc ? 0u : 3u), "graphics Canon rewrites all VS variants without DCC (%u)", canon_remapped);
     receipt.epoch++;
     receipt.loaded_bytes = receipt.saved_bytes;
     receipt.created = receipt.committed = 0;
@@ -977,6 +979,30 @@ done:
     close_session("graphics Canon recipes");
 }
 
+// 只要绑定反射（rp_shader_reflect_compute，张量核网络顶替）：同 cs-old-unaligned 的局面（旧库无窗口合同 + 非对齐基址，执行取库必拒）。
+//   反射只要绑定表，库里这份记录就该给出绑定：返回 0、不现编、库命中 +1、不派发（客体逐字节不变）、绑定表里有 NVN 存储槽 0（夹具绑的那个槽）。
+static void run_cs_reflect_case(const char *tag, uint32_t dev_align, uint32_t rem) {
+    if (!open_session(tag, dev_align, dev_align)) return;
+    make_library_cs(tag, &csrc, V_OLD_ABI);
+    const uint64_t B_off = SB_BASE + dev_align + rem, gbase = (uint64_t)(uintptr_t)guest;
+    for (unsigned i = 0; i < GUEST_BYTES; i += 4) word_put(i, rnd());
+    static uint8_t before[GUEST_BYTES]; memcpy(before, guest, sizeof before);
+    bind_program(tag, 0);
+    memcpy(rp_S.skey[5], guest_keys[0], 8); rp_S.skey_ok |= 1u << 5;
+    p_bind_buf ubo = {5, 0, gbase + UBO_OFF, 16}, s0 = {5, 0, gbase + B_off, SB_BOUND};
+    CHECK(rp_state_op(OP_BIND_UBO, &ubo, sizeof ubo) && rp_state_op(OP_BIND_SSBO, &s0, sizeof s0), "%s: CS UBO 0 / SSBO 0 bound", tag);
+    const uint64_t h0 = s2a_libpack_hits();
+    compile_calls = 0;
+    const struct rp_prog *p = NULL;
+    const int rc = rp_shader_reflect_compute(&p);
+    int sbuf0 = 0;
+    for (uint32_t i = 0; p && i < p->nent[0]; i++) sbuf0 |= p->ent[0][i].src_kind == NVN_RB_SBUFP && p->ent[0][i].src_reg == 0;
+    CHECK(rc == 0 && p && sbuf0, "%s: reflection from the old (no window ABI) library at an unaligned base (rc %d, prog %p, NVN storage slot 0 %d)", tag, rc, (const void *)p, sbuf0);
+    CHECK(compile_calls == 0 && s2a_libpack_hits() == h0 + 1, "%s: no live compile, one library hit (compiles %d hits+%d)", tag, compile_calls, (int)(s2a_libpack_hits() - h0));
+    CHECK(!memcmp(before, guest, sizeof before), "%s: reflection only, nothing dispatched (guest bytes unchanged)", tag);
+    close_session(tag);
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) return 2;
     case_dir = argv[1];
@@ -1078,6 +1104,7 @@ int main(int argc, char **argv) {
         struct result b = run_cs_case("cs-old-unaligned", 64, 4, V_OLD_ABI);
         CHECK(b.hit == 0 && b.mismatches != 0 && compile_calls == 1, "old CS library, unaligned base: library refused, live compile requested (hit %d compiles %d)", b.hit, compile_calls);
     }
+    run_cs_reflect_case("cs-old-unaligned-reflect", 64, 4);
     // 门：旧库（无窗口合同）。对齐基址照旧用库；非对齐基址必须拒库、走现编（现编桩无结果 = 不画），不返回成功兜底
     {
         compile_calls = 0;

@@ -170,9 +170,10 @@ int s2a_libpack_ubo_texture_coords(const struct s2a_libpack *lp, const uint8_t k
     int got = 0;
     if (!s2a_jv_obj_find(top, "bindings", &arr) && s2a_jv_is_array(arr)) {
         int nb = s2a_jv_arr_count(arr);
+        struct s2a_jv_it arr_it; s2a_jv_arr_begin(arr, &arr_it);   // 顺序取（见 jv.h s2a_jv_arr_next）
         for (int i = 0; i < nb && got < cap; i++) {
             struct s2a_jv b; char kind[24] = "", ty[96] = ""; uint32_t reg = 0, off = 0;
-            if (s2a_jv_arr_item(arr, i, &b) || jf_str(b, "kind", kind, sizeof kind)) continue;
+            if (s2a_jv_arr_next(&arr_it, &b) != 1 || jf_str(b, "kind", kind, sizeof kind)) continue;
             if (strcmp(kind, "tex_ubo") && strcmp(kind, "tbuf_ubo")) continue;
             if (!jf_str(b, "msl_type", ty, sizeof ty) && !strncmp(ty, "array<", 6)) continue;   // 句柄数组按 8k 逐项取，编译器另有坐标口径：不种
             if (jf_u32(b, "reg", &reg) || jf_u32(b, "off", &off) || reg >= 16 || (off & 3) || off / 4 >= 0x4000) continue;
@@ -398,9 +399,10 @@ static void lp_uword_emit(struct jw *j, const struct lp_uword *w) {
 static int lp_find_member(struct s2a_jv arr, const char *name, struct s2a_jv *out, int unique) {
     int n = s2a_jv_arr_count(arr);
     int found = 0;
+    struct s2a_jv_it arr_it2; s2a_jv_arr_begin(arr, &arr_it2);   // 顺序取（见 jv.h s2a_jv_arr_next）
     for (int i = 0; i < n; i++) {
         struct s2a_jv member; char msl[72] = "";
-        if (s2a_jv_arr_item(arr, i, &member) || jf_str(member, "msl_name", msl, sizeof msl) || strcmp(msl, name)) continue;
+        if (s2a_jv_arr_next(&arr_it2, &member) != 1 || jf_str(member, "msl_name", msl, sizeof msl) || strcmp(msl, name)) continue;
         if (found) return 1;
         *out = member;
         if (!unique) return 0;
@@ -536,15 +538,16 @@ static int lp_kind_metal_only(const char *kind) {
 
 static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_stage,
                             int stage_no, const char *v1_stage, int compute, const uint8_t *spv, size_t spv_size,
-                            int *sep, struct lp_emitted_bindings *emitted, char *why, size_t why_size) {
+                            int reflect_only, int *sep, struct lp_emitted_bindings *emitted, char *why, size_t why_size) {
     struct s2a_jv arr;
     if (s2a_jv_obj_find(top, "bindings", &arr) || !s2a_jv_is_array(arr))
         return lp_fail(why, why_size, "%s: no bindings array", lib_stage);
     int n = s2a_jv_arr_count(arr);
     if (n < 0) return lp_fail(why, why_size, "%s: bindings array syntax", lib_stage);
+    struct s2a_jv_it arr_it3; s2a_jv_arr_begin(arr, &arr_it3);   // 顺序取（见 jv.h s2a_jv_arr_next）
     for (int i = 0; i < n; i++) {
         struct s2a_jv b;
-        if (s2a_jv_arr_item(arr, i, &b)) return lp_fail(why, why_size, "%s bindings[%u] span", lib_stage, i);
+        if (s2a_jv_arr_next(&arr_it3, &b) != 1) return lp_fail(why, why_size, "%s bindings[%u] span", lib_stage, i);
         char msl[64] = "", kind[24] = "";
         uint32_t arg_id = 0;
         if (jf_str(b, "msl_name", msl, sizeof msl) || jf_str(b, "kind", kind, sizeof kind) || jf_u32(b, "arg_id", &arg_id))
@@ -633,6 +636,9 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
             uint32_t bank = 0;
             int has_bank = !jf_u32(b, "bank", &bank);
             if (compute && has_bank && (bank == 0 || bank == 2)) { slot = bank; has_slot = 1; }
+            // NVN2 推常量槽 k = c[24 + k]（Dsh.cs Reflect 记 drvcb + bank 24..31；nvn2_cmd.h NVN2_PUSH_BANK）：计算合同收 uniform 槽 24..31，
+            //   layout_ent 映 NVN_RB_PUSH（nvk_shader.c），与现编结果、iOS nvn_refl.m 同口径。张量核网络出口层的有效区域参数就在这里（tensor_rules.h）
+            else if (compute && has_bank && bank >= 24 && bank < 32) { slot = bank; has_slot = 1; }
             // 图形：映射 bank 0 与 bank 2，槽号 = bank。c0 = 驱动常量段（消费端 layout_ent slot 0 → NVN_RB_DRV0，rp_draw 按完整 0xA00
             //   驱动段供数：各阶段存储缓冲表 + 0x610 / 0x644 等宿主字）；c2 = 驱动句柄表被当常量缓冲读（vp_c2 / fp_c2；layout_ent
             //   slot 2 → NVN_RB_DRV2，rp_draw 按完整驱动表填组合 / 图像 / 分离贴图 / 分离采样器四张表，同 iOS nvn_mtl.m DRV2；现编结果同号）。
@@ -691,6 +697,10 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
         int mappable = is_support || has_slot || strstr(provenance, "\"uboHandle\"")
             || strstr(provenance, "\"nvnSlot\"")
             || (compute && (strstr(provenance, "\"uboPtr\"") || strstr(provenance, "\"uboSlot\"")));
+        // 只要绑定表（reflect_only，张量核网络顶替）：模块不执行，存储类绑定拿不到来源（gmem_map 池表等）也不会被读写——
+        //   不出这一行、记成已认领（覆盖核对照常过），其余绑定照常合成；顶替只看贴图 / 图 / 推常量（tensor_rules.h）。
+        //   真机 12-07 oot_tsi3：网络 8 键全因 cp_s2 / cp_s3 'gmem_map' 在这里整份拒，顶替拿不到绑定表 → 3D 全黑
+        if (!mappable && reflect_only && !strcmp(v1kind, "storage")) { lp_record_binding(emitted, binding, LP_BINDING_GUEST); continue; }
         if (!mappable)
             return lp_fail(why, why_size, "%s bindings[%u] %s kind '%s' has no consumable guest source", lib_stage, i, msl, kind);
         lp_record_binding(emitted, binding, is_support ? LP_BINDING_SUPPORT : LP_BINDING_GUEST);
@@ -919,9 +929,10 @@ static int lp_json_has_binding(struct s2a_jv top, int stage_no, uint32_t binding
     struct s2a_jv arr; *skipped_kind = 0;
     if (s2a_jv_obj_find(top, "bindings", &arr) || !s2a_jv_is_array(arr)) return 0;
     int n = s2a_jv_arr_count(arr);
+    struct s2a_jv_it arr_it4; s2a_jv_arr_begin(arr, &arr_it4);   // 顺序取（见 jv.h s2a_jv_arr_next）
     for (int i = 0; i < n; i++) {
         struct s2a_jv b; uint32_t arg = 0; char kind[24] = "";
-        if (s2a_jv_arr_item(arr, i, &b) || jf_u32(b, "arg_id", &arg) || arg * 6 + (uint32_t)stage_no != binding) continue;
+        if (s2a_jv_arr_next(&arr_it4, &b) != 1 || jf_u32(b, "arg_id", &arg) || arg * 6 + (uint32_t)stage_no != binding) continue;
         if (!jf_str(b, "kind", kind, sizeof kind) && lp_kind_metal_only(kind))
             { *skipped_kind = 1; continue; }
         return 1;
@@ -1064,10 +1075,11 @@ static int lp_stage_ssbo_window(struct s2a_jv top, const struct s2a_libpack_gfx 
     int count = s2a_jv_obj_find(top, "bindings", &bindings) ? -1 : s2a_jv_arr_count(bindings);
     if (count < 0) return lp_fail_reflect(why, why_size, "%s %s SSBO window bindings missing", contract->key, contract->json_name);
     int storage = 0, drv0 = 0;
+    struct s2a_jv_it bindings_it; s2a_jv_arr_begin(bindings, &bindings_it);   // 顺序取（见 jv.h s2a_jv_arr_next）
     for (int i = 0; i < count; i++) {
         struct s2a_jv binding;
         char kind[24];
-        if (s2a_jv_arr_item(bindings, i, &binding) || jf_str(binding, "kind", kind, sizeof kind))
+        if (s2a_jv_arr_next(&bindings_it, &binding) != 1 || jf_str(binding, "kind", kind, sizeof kind))
             return lp_fail_reflect(why, why_size, "%s %s SSBO window binding unreadable", contract->key, contract->json_name);
         if (!strcmp(kind, "sbuf_ubo") || !strcmp(kind, "ubo_ptr") || !strcmp(kind, "sbuf_push") ||
             !strcmp(kind, "gmem_map") || !strcmp(kind, "gmem_log") || !strcmp(kind, "geometry"))
@@ -1186,11 +1198,12 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         }
         if (nvn == 1 && gfx) lp_adapt_fragment(gfx->color_outputs, &spv, &sn);
         const int stage_no = lp_stage_no(st);
-        {
+        const int refl = gfx && gfx->reflect_only;   // 只要绑定表（s2a_libpack_gfx.reflect_only）：下面三道「能不能在本设备上跑」的闸不核
+        if (!refl) {
             int window = lp_stage_ssbo_window(top, gfx, stage_no, spv, sn, contract, why, why_size);
             if (window != 0) { out = window; goto done; }
         }
-        {   char cw[128] = ""; const size_t sn0 = sn; const uint64_t il0 = s2a_libpack_interlock_dropped();
+        if (!refl) {   char cw[128] = ""; const size_t sn0 = sn; const uint64_t il0 = s2a_libpack_interlock_dropped();
             if (s2a_libpack_spv_admit_caps(spv, &sn, cw, sizeof cw)) { lp_fail_reflect(why, why_size, "%s %s %s", khex, sname, cw); goto done; }
             if (s2a_libpack_interlock_dropped() != il0 && !atomic_exchange(&lp->ilk_said, 1))   // 每局首次一行具名红，之后只计数
                 LP_RED("libpack_interlock_dropped: program %s %s uses a fragment interlock critical section; the device has no "
@@ -1210,10 +1223,11 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         struct s2a_jv vi;
         if (!s2a_jv_obj_find(top, "vertex_inputs", &vi) && s2a_jv_is_array(vi)) {
             int vn = s2a_jv_arr_count(vi);
+            struct s2a_jv_it vi_it; s2a_jv_arr_begin(vi, &vi_it);   // 顺序取（见 jv.h s2a_jv_arr_next）
             for (int i = 0; i < vn; i++) {
                 struct s2a_jv ve;
                 uint32_t loc = 0;
-                if (!s2a_jv_arr_item(vi, i, &ve) && !jf_u32(ve, "location", &loc) && loc < 32) mask |= 1u << loc;
+                if (s2a_jv_arr_next(&vi_it, &ve) == 1 && !jf_u32(ve, "location", &loc) && loc < 32) mask |= 1u << loc;
             }
         }
         {   // 尺寸表 ABI：2 = 读支撑缓冲 2608 起的尺寸表，要 3776 字节（见 LP_SUPPORT_ABI2_BYTES）；没有这一项 = 不读表
@@ -1225,7 +1239,7 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
             //   装不下的结果建不出计算管线（vkCreateComputePipelines 必败），出库前如实拒、退回现编
             //   （现编路径 DirectSharedSpill.Rewrite 会把溢出数组改写进宿主绑定的设备缓冲）。每个计算着色器都核：安卓原生绑定约定（12-02）
             //   的 _b.json 不再带 Metal 侧 32K 阈值的 spill 标记，原先只在带它时才核
-            if (compute) {
+            if (compute && !refl) {
                 uint64_t wg = 0;
                 const char *werr = s2a_spv_workgroup_bytes(spv, sn, &wg);
                 if (werr) { lp_fail_reflect(why, why_size, "%s %s: %s", khex, sname, werr); goto done; }
@@ -1240,7 +1254,7 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         const char *v1_stage = lp_v1_stage_name(st);
         struct lp_emitted_bindings *emitted = &contract->emitted;
         struct lp_spv_bindings *declared = &contract->declared;
-        if (lp_emit_bindings(binds, top, st, stage_no, v1_stage, compute, spv, sn, bind_sep, emitted, why, why_size)) goto done;
+        if (lp_emit_bindings(binds, top, st, stage_no, v1_stage, compute, spv, sn, refl, bind_sep, emitted, why, why_size)) goto done;
         if (lp_spv_read_bindings(spv, sn, declared)) {
             lp_fail_reflect(why, why_size, "%s %s decorations unreadable", khex, sname);
             goto done;
@@ -1349,9 +1363,10 @@ int s2a_libpack_stage_sbuf_slots(const struct s2a_libpack *lp_c, const uint8_t k
         if (s2a_jv_obj_find(top, "bindings", &arr) || !s2a_jv_is_array(arr)) goto done;
         int n = s2a_jv_arr_count(arr);
         if (n < 0) goto done;
+        struct s2a_jv_it arr_it5; s2a_jv_arr_begin(arr, &arr_it5);   // 顺序取（见 jv.h s2a_jv_arr_next）
         for (int i = 0; i < n; i++) {
             struct s2a_jv b; char kind[24] = ""; uint32_t reg = 0;
-            if (s2a_jv_arr_item(arr, i, &b) || jf_str(b, "kind", kind, sizeof kind)) goto done;
+            if (s2a_jv_arr_next(&arr_it5, &b) != 1 || jf_str(b, "kind", kind, sizeof kind)) goto done;
             const int cls = lp_kind_storage_class(kind);
             if (cls < 0) goto done;
             if (cls == 0) continue;

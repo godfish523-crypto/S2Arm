@@ -42,11 +42,7 @@
 #include <sys/mman.h>
 #include <errno.h>
 #include <pthread.h>
-#if TARGET_OS_OSX
-#define DM_MEM_CAP_DEFAULT_GB 24
-#else
-#define DM_MEM_CAP_DEFAULT_GB 0
-#endif
+#include "mem_cap.h"
 #include <pthread/qos.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
@@ -2639,7 +2635,7 @@ NVN(nvnCommandBufferBindDepthStencilState, void, NVNcommandBuffer *c, const NVNd
 //   游戏会用这个读数定堆：一款体育游戏给每个 shape 录最多 23 种顶点状态（属性 + 流 + 每个流一次 BindVertexBuffer），把各次 GetCommandMemoryUsed 加进 shape 的预录命令大小，
 //   再算进 GPU 块的提示大小，按 4 KB 进位后从按真机校准的模型堆里取；多报让块多占一页，模型堆放不下块描述，比赛中途拿空内存池建的 buffer 崩溃
 NVN(nvnCommandBufferBindVertexAttribState, void, NVNcommandBuffer *c, int n, const NVNvertexAttribState *st) {
-    if (n < 0 || n > 16) { LOG("【红】 BindVertexAttribState n=%d", n); return; }
+    if (n < 0 || n > NVN_VATTR_MAX) { LOG("【红】 BindVertexAttribState n=%d（上限 %d）", n, NVN_VATTR_MAX); return; }
     uint32_t drv = nvn2_on() ? 8 + 4 * (uint32_t)(n + (n & 1)) : 68;
     DEV_EXACT(OP_BIND_VATTR, drv, p_bind_vattr *r = RECN(c, OP_BIND_VATTR, p_bind_vattr, st, n); r->first = 0; r->n = n; memcpy(r->st, st, 4 * n));
 }
@@ -3881,12 +3877,12 @@ static void dump_frame(void) {
             LOG("[nvn] queue sync waits up to frame %llu: QueueWaitSync %llu, on a sync not fenced yet %llu (audit #1534 P1-23 probe)", (unsigned long long)g_frame, (unsigned long long)n0, (unsigned long long)n1); }
     }
     g_frame++; cs_dump();
-    // Every 300 frames read resident memory and hand it to the graphics layer to print the memory readout line (nvn_be_mem_stat, low frequency, capped). Memory watchdog: when resident memory exceeds the cap, log a failure and exit on its own. On by default only on the Mac host (24 GB: runaway host memory
-    // drags the whole machine into a kernel panic, which happened twice with other programs on the same machine), or set for tests with DM_MEM_CAP_GB=<integer>; the player's iOS app has no cap (exiting before the system kills it is pointless and only adds another kind of crash)
+    // Every 300 frames read resident memory and hand it to the graphics layer to print the memory readout line (nvn_be_mem_stat, low frequency, capped). Memory watchdog: when resident memory exceeds the cap, log a failure and exit on its own.
+    //   Cap only from DM_MEM_CAP_GB (mem_cap.h); unset = no cap in every player build, iOS and Mac alike (exiting before the system acts is pointless and only adds another kind of crash; #3005). Dev / test launches that guard against a runaway host dragging the machine into a kernel panic set it explicitly (runtime/run_mac.sh)
     if (g_frame % 300 == 0) { task_vm_info_data_t vi; mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
         if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &cnt) == KERN_SUCCESS) { unsigned long long mb = (unsigned long long)(vi.phys_footprint >> 20); void nvn_be_mem_stat(unsigned long long, unsigned long long); nvn_be_mem_stat(g_frame, mb);
-            static long cap = -1; if (cap < 0) { const char *e = getenv("DM_MEM_CAP_GB"); cap = e ? atol(e) : DM_MEM_CAP_DEFAULT_GB; }
-            if (cap > 0 && mb > (unsigned long long)cap * 1024) { LOG("【红】 memory watchdog: resident %llu MB over the limit of %ld GB (frame %llu), exiting", mb, cap, (unsigned long long)g_frame); _exit(86); } } }
+            static long cap = -1; if (cap < 0) cap = dm_mem_cap_gb(getenv("DM_MEM_CAP_GB"));   // 没设 = 不设上限（mem_cap.h）
+            if (dm_mem_over(mb, cap)) { LOG("【红】 memory watchdog: resident %llu MB over the limit of %ld GB (frame %llu), exiting", mb, cap, (unsigned long long)g_frame); _exit(86); } } }
     dm_guest_frame_tick();   // Deterministic guest clock (DM_DETCLOCK, host hle_os.c): each present advances a fixed step; a no-op when not enabled
 }
 // ---------- Timing instrumentation (per-frame rows written to DM_NVN_TSV: frame / @metric / value; every 300 frames a summary of p50 / p95 / max) ----------

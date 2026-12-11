@@ -8,8 +8,8 @@
 //     暂停 / 取消在它返回后的第一个检查点生效（界面显示「正在暂停…」）。
 //   续跑：每段跑完写 job.json（已完成的段、游戏号 / 名、原件书签、已用时间）。App 被杀再进来从第一个没完成的段重跑——每段都从段开头重做（各段幂等：
 //     解包先删 extract.tmp、改写先重新播种产物根、签名 / 装库按清单里实际指向的版本目录做），段内做了一半的不续。
-//   后台（界面层调 s2a_onphone_pack_set_background / bg_expired，ios/onphone_pack_ui.m 写清每段的预期）：GPU 段（着色器出库与预编）在后台停在检查点等回前台；
-//     其余段在系统给的后台时间里照跑，时间快到时停在下一个检查点（不丢进度，已完成的段都已落盘）。
+//   后台（界面层调 s2a_onphone_pack_set_background / bg_expired，ios/onphone_pack_ui.m 写清每段的预期）：各段在系统给的后台时间里照跑，时间快到时停在下一个检查点
+//     （不丢进度，已完成的段都已落盘）；只有声明了要 GPU 的那一步（段 7 末尾的首查预热，s2a_onphone_pack_py_gpu）在后台停在检查点等回前台。
 //   不设门：内存只采样记录（每 0.25 秒 phys_footprint / os_proc_available_memory，峰值进日志）和告警提示，不拦。
 #import <Foundation/Foundation.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -46,11 +46,12 @@ static const struct { const char *key, *py; double prior_s; int kind, gpu; } ST[
     [S2A_OPP_REWRITE]        = {"onphonePack.stage.rewrite", "rewrite", 50, K_PY, 0},
     [S2A_OPP_PROFILE]        = {"onphonePack.stage.profile", "profile", 3, K_PY, 0},
     [S2A_OPP_SHADER_EXTRACT] = {"onphonePack.stage.shaderExtract", "shaderextract", 20, K_PY, 0},   // ctypes 调 s2a_nx_unpack 库的 s2a_nx_extract_main（pack/onphone/driver.py shader_extract，Mac 审计跑同一个函数）
-    [S2A_OPP_SHADER_BUILD]   = {"onphonePack.stage.shaderBuild", "shaderbuild", 1800, K_PY, 1},   // 编排在嵌入 Python 里（pack/onphone/shader_build.py），Metal 侧经 ctypes 调 onphone_pack_shader.m；要 GPU，进后台停在检查点
+    [S2A_OPP_SHADER_BUILD]   = {"onphonePack.stage.shaderBuild", "shaderbuild", 1800, K_PY, 0},   // 段级不要 GPU：翻译 / 编库是编译服务的 CPU 活，后台照跑（12-11 真机：继续处理任务下后台编了 5.5 分钟、约 0.7 核）；只有首查预热那一步由 Python 声明要 GPU（s2a_onphone_pack_py_gpu）   // 编排在嵌入 Python 里（pack/onphone/shader_build.py），Metal 侧经 ctypes 调 onphone_pack_shader.m；要 GPU，进后台停在检查点
     [S2A_OPP_KIT]            = {"onphonePack.stage.kit", "kit", 1, K_PY, 0},
     [S2A_OPP_PACKAGE]        = {"onphonePack.stage.package", "package", 5, K_PY, 0},
     [S2A_OPP_SIGN]           = {"onphonePack.stage.sign", NULL, 5, K_C, 0},
     [S2A_OPP_INSTALL]        = {"onphonePack.stage.install", NULL, 15, K_C, 0},
+    [S2A_OPP_PREBUILD]       = {"onphonePack.stage.prebuild", NULL, 20, K_C, 1},   // 建管线用 Metal：后台不跑（同段 7）
 };
 
 const char *s2a_onphone_pack_stage_key(int s) { return s >= 0 && s < S2A_OPP_COUNT ? ST[s].key : ""; }
@@ -67,6 +68,7 @@ NSString *s2a_onphone_pack_stage_name(int s) {   // 键逐个写成字面量（t
         case S2A_OPP_PACKAGE: return S2AL(@"onphonePack.stage.package");
         case S2A_OPP_SIGN: return S2AL(@"onphonePack.stage.sign");
         case S2A_OPP_INSTALL: return S2AL(@"onphonePack.stage.install");
+        case S2A_OPP_PREBUILD: return S2AL(@"onphonePack.stage.prebuild");
         default: return @"";
     }
 }
@@ -78,16 +80,21 @@ static struct {
     int active;                       // 编排线程活着
     int state, stage, status[S2A_OPP_COUNT];
     double stage_frac, sub_lo, sub_hi; int frac_override;
+    int sub_gpu;   // 当前分步要 GPU（Python 经 s2a_onphone_pack_py_gpu 声明；段开始时清零）
     int pause_why, cancel, background, mem_warned;
     double elapsed_acc, run_t0, stage_acc, stage_t0;   // 只算在跑的时间：run_t0 / stage_t0 = 这一段连续在跑的起点，0 = 没在计
     uint64_t fp, av, peak;
     char gid[20], name[256], version[64], src_name[256], why[1024], note[512];
     char degrade[512];                // 段 7 走空库的具名原因（phone_pack.py shaderbuild 交回的 degrade，取自报错原文首行）；续跑标记里存着
     char work[1024], job[1100], src[2048], keys[1024];
+    char run_id[40];                  // 本单号：开始出包时新给、续跑沿用（存进 job.json），写进终态文件 pack.state
     NSData *bookmark;
     s2a_opp_cb cb; void *ctx;
     double last_notify;
     long s7_keys;                     // 段 7 着色器数（进度文件「直连库·翻译与收尾」的总数）：段 7 先验 = 数 × S7_PER_KEY_S
+    char s7_ph[64]; double s7_ph_t0;  // 段 7 当前分步名与它开始时的在跑时钟（暂停不计）
+    struct { double t, f; } s7_h[256]; int s7_hn;   // 本分步近 300 秒的（在跑时钟, 完成比），算速度用
+    double s7_rem;                    // 段 7 还要多少秒（s2a_opp_s7_rem；< 0 = 没有，退回整段算法）
     double total_shown;               // 显示过的总进度（只增不减）
 } G;
 // Python 线程（一个进程只起一次，常驻）
@@ -116,7 +123,9 @@ static void clock_run_locked(int on) {
     if (on && !G.run_t0) { G.run_t0 = t; G.stage_t0 = t; }
     if (!on && G.run_t0) { G.elapsed_acc += t - G.run_t0; G.stage_acc += t - G.stage_t0; G.run_t0 = G.stage_t0 = 0; }
 }
-static const double S7_PER_KEY_S = 0.07;   // 段 7 每支着色器先验秒数（12-09 Mac 判官一款大型 3D 游戏 4 路 20733 支 1615 秒 ≈ 0.078，含已挪出的基础管线约 385 秒）
+static const double S7_PER_KEY_S = 0.11;   // 段 7 每支着色器先验秒数（12-11 实机冷局一款大型 3D 游戏 20733 支 2299 秒 ≈ 0.11；原先 0.07 取自 Mac 判官 4 路）
+static double run_clock_locked(void) { return G.elapsed_acc + (G.run_t0 ? now_s() - G.run_t0 : 0); }   // 本单在跑时钟（暂停不计）
+static void s7_reset_locked(void) { G.s7_ph[0] = 0; G.s7_ph_t0 = 0; G.s7_hn = 0; G.s7_rem = -1; }
 static void snap_locked(s2a_opp_snapshot *o) {
     memset(o, 0, sizeof *o);
     o->state = G.state; o->stage = G.stage; memcpy(o->status, G.status, sizeof o->status);
@@ -131,7 +140,7 @@ static void snap_locked(s2a_opp_snapshot *o) {
     }
     if (G.s7_keys > 0) prior[S2A_OPP_SHADER_BUILD] = G.s7_keys * S7_PER_KEY_S;
     int run = G.status[G.stage] == S2A_OPP_ST_RUNNING;
-    o->eta_s = s2a_opp_eta(S2A_OPP_COUNT, prior, done, run ? G.stage : G.stage + 1, run ? o->stage_frac : 0, run ? o->stage_elapsed_s : 0, &o->eta_rated);
+    o->eta_s = s2a_opp_total_eta(S2A_OPP_COUNT, prior, done, G.stage, run, o->stage_frac, o->stage_elapsed_s, S2A_OPP_SHADER_BUILD, G.s7_rem, &o->eta_rated);   // 规则见 onphone_verdict.h
     double tf = G.state == S2A_OPP_DONE ? 1 : o->elapsed_s + o->eta_s > 0 ? o->elapsed_s / (o->elapsed_s + o->eta_s) : 0;
     if (tf > G.total_shown) G.total_shown = tf;
     o->total_frac = G.total_shown;
@@ -151,6 +160,14 @@ static void notify_locked(int force) {   // 回调到主线程；进度类最多
     dispatch_async(dispatch_get_main_queue(), ^{ cb(s, ctx); free(s); });
 }
 
+// ---- 终态文件 pack.state（脚本只认这个判出完没有，格式见 onphone_verdict.h s2a_opp_state_json） ----
+static void write_state_locked(const char *state) {
+    char line[512];
+    if (!G.work[0] || s2a_opp_state_json(G.run_id, state, G.gid, G.stage + 1, line, sizeof line) < 0) { plog("【红】终态文件写不出（单号「%s」，状态 %s）", G.run_id, state); return; }
+    NSString *p = [@(G.work) stringByAppendingPathComponent:@"pack.state"];
+    if (![[NSData dataWithBytes:line length:strlen(line)] writeToFile:p atomically:YES]) plog("【红】终态文件写不进 %s（状态 %s）", p.UTF8String, state);
+}
+
 // ---- 续跑标记 job.json ----
 static NSString *job_path(void) { return [@(G.job) stringByAppendingPathComponent:@"job.json"]; }
 static void save_job_locked(void) {
@@ -159,7 +176,7 @@ static void save_job_locked(void) {
     double el = G.elapsed_acc + (G.run_t0 ? now_s() - G.run_t0 : 0);
     NSDictionary *d = @{@"v": @1, @"src": @(G.src), @"bookmark": [G.bookmark base64EncodedStringWithOptions:0] ?: @"", @"status": st,
                         @"gid": @(G.gid), @"name": @(G.name), @"version": @(G.version), @"src_name": @(G.src_name), @"elapsed": @(el),
-                        @"failed": @(G.state == S2A_OPP_FAILED), @"why": @(G.why), @"note": @(G.note), @"degrade": @(G.degrade), @"stage": @(G.stage)};
+                        @"failed": @(G.state == S2A_OPP_FAILED), @"why": @(G.why), @"note": @(G.note), @"degrade": @(G.degrade), @"stage": @(G.stage), @"run_id": @(G.run_id)};
     NSData *j = [NSJSONSerialization dataWithJSONObject:d options:NSJSONWritingPrettyPrinted error:nil];
     if (![j writeToFile:job_path() atomically:YES]) plog("【黄】续跑标记写不进 %s（App 被杀后要从头来）", job_path().UTF8String);
 }
@@ -176,6 +193,7 @@ static void apply_job_locked(NSDictionary *d) {
     snprintf(G.version, sizeof G.version, "%s", str_of(d[@"version"]).UTF8String); snprintf(G.src_name, sizeof G.src_name, "%s", str_of(d[@"src_name"]).UTF8String);
     snprintf(G.why, sizeof G.why, "%s", str_of(d[@"why"]).UTF8String); snprintf(G.note, sizeof G.note, "%s", str_of(d[@"note"]).UTF8String);
     snprintf(G.degrade, sizeof G.degrade, "%s", str_of(d[@"degrade"]).UTF8String);
+    snprintf(G.run_id, sizeof G.run_id, "%s", str_of(d[@"run_id"]).UTF8String);
     NSArray *st = [d[@"status"] isKindOfClass:NSArray.class] ? d[@"status"] : @[];
     for (int i = 0; i < S2A_OPP_COUNT; i++) { int v = (int)st.count == S2A_OPP_COUNT ? [st[i] intValue] : 0; G.status[i] = v == S2A_OPP_ST_DONE || v == S2A_OPP_ST_SKIPPED ? v : S2A_OPP_ST_TODO; }   // 段数与存档不同（段表改过）：存的段号对不上，全部从头跑
     G.stage = [d[@"stage"] intValue]; G.elapsed_acc = [d[@"elapsed"] doubleValue];
@@ -184,6 +202,7 @@ static void apply_job_locked(NSDictionary *d) {
 }
 
 // ---- 检查点 ----
+static int stage_gpu_locked(int s) { return ST[s].gpu || (s == G.stage && G.sub_gpu); }   // 段级标志或当前分步声明了要 GPU（g_mu 内）
 static int gate_locked(int gpu) {   // → 1 = 取消
     for (;;) {
         if (G.cancel) return 1;
@@ -202,7 +221,12 @@ static int gate_locked(int gpu) {   // → 1 = 取消
     }
     return 0;
 }
-int s2a_onphone_pack_py_check(void) { pthread_mutex_lock(&g_mu); int r = gate_locked(ST[G.stage].gpu); pthread_mutex_unlock(&g_mu); return r; }
+int s2a_onphone_pack_py_check(void) { pthread_mutex_lock(&g_mu); int r = gate_locked(stage_gpu_locked(G.stage)); pthread_mutex_unlock(&g_mu); return r; }
+void s2a_onphone_pack_py_gpu(int on) {   // Python 声明接下来这一步要不要 GPU（iPhone 后台不能往 GPU 交活）；声明「要」之后由调用方过一次检查点（在后台就停着等回前台）
+    pthread_mutex_lock(&g_mu);
+    if (G.sub_gpu != !!on) { G.sub_gpu = !!on; plog("  · 这一步%s GPU（段「%s」）", on ? "要" : "不再要", ST[G.stage].key); }
+    pthread_mutex_unlock(&g_mu);
+}
 void s2a_onphone_pack_pause(void) {
     pthread_mutex_lock(&g_mu);
     if (G.active && !G.cancel) { G.pause_why |= S2A_OPP_PAUSE_USER; if (G.state == S2A_OPP_RUNNING) G.state = S2A_OPP_PAUSING; plog("玩家点了暂停"); notify_locked(1); }
@@ -217,7 +241,7 @@ void s2a_onphone_pack_continue(void) {
 }
 void s2a_onphone_pack_set_background(int bg) {
     pthread_mutex_lock(&g_mu);
-    if (G.background != !!bg) { G.background = !!bg; if (G.active) plog("App %s（当前段「%s」%s）", bg ? "进后台" : "回前台", ST[G.stage].key, ST[G.stage].gpu && bg ? "要 GPU，停在检查点等回前台" : ""); }
+    if (G.background != !!bg) { G.background = !!bg; if (G.active) plog("App %s（当前段「%s」%s）", bg ? "进后台" : "回前台", ST[G.stage].key, stage_gpu_locked(G.stage) && bg ? "要 GPU，停在检查点等回前台" : ""); }
     pthread_cond_broadcast(&g_cv); notify_locked(1);
     pthread_mutex_unlock(&g_mu);
 }
@@ -256,7 +280,7 @@ static void tail_progress(void) {   // 读进度文件里这一分步开始后�
     pthread_mutex_lock(&g_mu); off_t off = g_progress_off; int ov = G.frac_override, s7 = G.stage == S2A_OPP_SHADER_BUILD; pthread_mutex_unlock(&g_mu);
     if (ov || !g_progress_path[0]) return;
     FILE *f = fopen(g_progress_path, "r"); if (!f) return;
-    char buf[65536]; long done = -1, total = 0, keys = 0; double f7 = -1; off_t end = off;
+    char buf[65536]; long done = -1, total = 0, keys = 0; double f7 = -1; off_t end = off; char ph[64] = ""; double phf = -1;
     if (!fseeko(f, off, SEEK_SET)) {
         size_t n = fread(buf, 1, sizeof buf - 1, f); buf[n] = 0;
         char *p = buf, *nl;
@@ -265,7 +289,7 @@ static void tail_progress(void) {   // 读进度文件里这一分步开始后�
             char *c[4] = {0}; int k = 0; for (char *q = p; k < 4 && q; k++) { c[k] = q; q = strchr(q, '\t'); if (q) *q++ = 0; }
             if (k == 4) {
                 long d = strtol(c[2], NULL, 10), tt = strtol(c[3], NULL, 10);
-                if (s7) { double x = s2a_opp_s7_frac(c[1], d, tt, &keys); if (x >= 0) f7 = x; }
+                if (s7) { double x = s2a_opp_s7_frac(c[1], d, tt, &keys); if (x >= 0) f7 = x; if (tt > 0) { snprintf(ph, sizeof ph, "%s", c[1]); phf = (double)(d < 0 ? 0 : d > tt ? tt : d) / tt; } }
                 else { done = d; total = tt; }
             }
             p = nl + 1;
@@ -277,6 +301,15 @@ static void tail_progress(void) {   // 读进度文件里这一分步开始后�
     if (g_progress_off == end && !G.frac_override) {
         if (keys > 0) G.s7_keys = keys;
         if (s7 && f7 >= 0) G.stage_frac = G.sub_lo + (G.sub_hi - G.sub_lo) * f7;
+        if (s7 && ph[0] && phf >= 0) {   // 段 7 分步速度：分步换了就从头记；只留近 300 秒
+            double rc = run_clock_locked();
+            if (strcmp(ph, G.s7_ph)) { snprintf(G.s7_ph, sizeof G.s7_ph, "%s", ph); G.s7_ph_t0 = rc; G.s7_hn = 0; }
+            int k = 0; for (int i = 0; i < G.s7_hn; i++) if (rc - G.s7_h[i].t <= 300) G.s7_h[k++] = G.s7_h[i];
+            G.s7_hn = k; if (G.s7_hn == (int)(sizeof G.s7_h / sizeof G.s7_h[0])) { memmove(G.s7_h, G.s7_h + 1, sizeof G.s7_h - sizeof G.s7_h[0]); G.s7_hn--; }
+            G.s7_h[G.s7_hn].t = rc; G.s7_h[G.s7_hn].f = phf; G.s7_hn++;
+            double dt = rc - G.s7_h[0].t, df = phf - G.s7_h[0].f, rate = dt >= 30 && df > 0 ? df / dt : 0;
+            G.s7_rem = s2a_opp_s7_rem(G.s7_ph, phf, rate, G.s7_keys, rc - G.s7_ph_t0);
+        }
         else if (!s7 && done >= 0 && total > 0) G.stage_frac = G.sub_lo + (G.sub_hi - G.sub_lo) * (double)(done > total ? total : done) / total;
     }
     pthread_mutex_unlock(&g_mu);
@@ -288,6 +321,7 @@ static void *sampler(void *a) {
         pthread_mutex_lock(&g_mu); int act = G.active; pthread_mutex_unlock(&g_mu);
         if (!act) return NULL;
         tail_progress();
+        static unsigned tick; if (++tick % 120 == 0) { pthread_mutex_lock(&g_mu); if (G.active && G.state == S2A_OPP_RUNNING) save_job_locked(); pthread_mutex_unlock(&g_mu); }   // 每 30 秒落一次已用时间（12-11 xres：段 7 中途被杀，续跑「已用」从 19:52 掉成 2:32）
         uint64_t fp = footprint(), av = os_proc_available_memory();
         pthread_mutex_lock(&g_mu); G.fp = fp; G.av = av; if (fp > G.peak) G.peak = fp; notify_locked(0); pthread_mutex_unlock(&g_mu);
     }
@@ -544,6 +578,34 @@ fail:
     snprintf(why, wn, "%s", e.localizedDescription.UTF8String ?: "?"); plog("【红】装库失败：%s", e.description.UTF8String); return 1;
 }
 
+// ---- 预建开局管线（段 12，12-10） ----
+// 这一款开局的前半段提前到出包末尾跑：按开局同一套取法定路径（启动上下文按款解析 → S2A_GAME_DATA / S2A_DOCS，宿主 direct_paths 同一份逻辑 → 着色器库 /
+//   映射表 / DM_PSO_USER），图形层照开局建设备、读映射表、开本机归档（wire/<号>/pipelines，身份同开局），按种子两种深度模式各建一遍写进归档
+//   （graphics/nvn/gfx/nvn/nvn_mtl.m nvn_pso_prebuild）。本进程从此就是这一款的（今天本来一进程一款：app.m library_play_go），
+//   同进程接着点开始直接用；点别款走已有的「重开 App」。建不成不拦出包（游戏已装好，只是首局照旧现编），原因进日志与段结论
+void s2a_direct_paths_ahead(uint64_t pid) __attribute__((weak_import));                              // graphics/nvn/host_adapt.m
+int nvn_pso_prebuild(long *lines, uint64_t *compiled, uint64_t *written) __attribute__((weak_import));   // graphics/nvn/gfx/nvn/nvn_mtl.m
+int s2a_app_bind_game(const char *gid);   // ios/app.m：本进程绑定这一款；已绑别款 / 已开过局回非 0
+static int stage_prebuild(char *why, size_t wn) {
+    (void)why; (void)wn;
+    if (!s2a_direct_paths_ahead || !nvn_pso_prebuild) { cverdict("写进归档的开局管线", 0, "这个宿主没有直连图形层", NULL); return 0; }
+    s2a_launch_ctx c; char w[600] = "";
+    if (s2a_launch_ctx_resolve_game(&c, s2a_launch_ctx_bundle_dir(), getenv("HOME"), G.gid, w, sizeof w)) {
+        plog("【黄】预建开局管线：按款解析启动上下文失败（%s），不预建，首局开局时照旧建", w); cverdict("写进归档的开局管线", 0, "启动上下文解析失败：", w); return 0; }
+    if (s2a_app_bind_game(G.gid)) {
+        plog("预建开局管线：本进程已开过局或已为别的游戏预建（一进程一款），这一款不预建，开局时照旧建"); cverdict("写进归档的开局管线", 0, "本进程已绑定别的游戏", NULL); return 0; }
+    setenv("S2A_GAME_DATA", c.game_data, 1); setenv("S2A_DOCS", c.docs, 1);   // 同开局 launchctx.c export_env；选游戏时按同一上下文再写一遍，值相同
+    native_progress(0.05);
+    s2a_direct_paths_ahead(strtoull(G.gid, NULL, 16));   // 程序号 = 游戏号（单程序款；多程序合集根程序同号，切程序时宿主照旧换路径）
+    long lines = 0; uint64_t compiled = 0, written = 0;
+    int rc = nvn_pso_prebuild(&lines, &compiled, &written);
+    native_progress(1);
+    if (rc) { plog("【黄】预建开局管线没做成（退出 %d，原因见上面图形层的行），首局开局时照旧建", rc); cverdict("写进归档的开局管线", 0, "图形层预建失败，见 host.log", NULL); return 0; }
+    plog("预建开局管线：清单 %ld 行 × 两种深度模式，预建 %llu 条，写入归档 %llu 条（%s）", lines, (unsigned long long)compiled, (unsigned long long)written, getenv("DM_PSO_USER") ?: "?");
+    cverdict("写进归档的开局管线", (long)written, lines ? "清单里的管线归档里都已有（之前建过）" : "这一款没有预热清单（种子 / 本机清单都没有）", NULL);
+    return 0;
+}
+
 // ---- 编排线程 ----
 
 // 出包结束（出好 / 失败 / 取消，G.active 已清）：起装完后台编。出好的那款排最前（段 7 留下的逐对清单，种子里的对先编；没编到的运行时用基础版本顶上），
@@ -581,8 +643,8 @@ static void *runner(void *a) {
         for (int s = 0; s < S2A_OPP_COUNT; s++) {
             if (G.status[s] == S2A_OPP_ST_DONE || G.status[s] == S2A_OPP_ST_SKIPPED) continue;
             G.stage = s;
-            if (gate_locked(ST[s].gpu)) goto cancelled;
-            G.status[s] = S2A_OPP_ST_RUNNING; G.stage_frac = 0; G.sub_lo = 0; G.sub_hi = 1; G.frac_override = 0; G.stage_acc = 0; G.stage_t0 = G.run_t0 ? now_s() : 0;
+            if (gate_locked(stage_gpu_locked(s))) goto cancelled;
+            G.status[s] = S2A_OPP_ST_RUNNING; G.stage_frac = 0; G.sub_lo = 0; G.sub_hi = 1; G.frac_override = 0; G.sub_gpu = 0; s7_reset_locked(); G.stage_acc = 0; G.stage_t0 = G.run_t0 ? now_s() : 0;
             plog("▶ 段 %d「%s」开始：phys_footprint %.1f MB，可用 %.1f MB", s + 1, ST[s].key, footprint() / 1048576.0, os_proc_available_memory() / 1048576.0);
             notify_locked(1);
             pthread_mutex_unlock(&g_mu);
@@ -590,7 +652,7 @@ static void *runner(void *a) {
             g_cverdict[0] = 0;
             if (s == S2A_OPP_SHADER_BUILD) { pthread_mutex_lock(&g_mu); G.degrade[0] = 0; pthread_mutex_unlock(&g_mu); }   // 段 7 重跑：降级原因按这一次的结果重算
             if (ST[s].kind == K_PY) rc = run_py_stage(s, &res, why, sizeof why);
-            else rc = s == S2A_OPP_SIGN ? stage_sign(why, sizeof why) : stage_install(why, sizeof why);
+            else rc = s == S2A_OPP_SIGN ? stage_sign(why, sizeof why) : s == S2A_OPP_INSTALL ? stage_install(why, sizeof why) : stage_prebuild(why, sizeof why);
             pthread_mutex_lock(&g_mu);
             if (G.cancel || rc == 2) goto cancelled;
             if (s == S2A_OPP_IDENTIFY && !rc) {
@@ -603,7 +665,7 @@ static void *runner(void *a) {
             if (rc) {
                 G.status[s] = S2A_OPP_ST_FAILED; G.state = S2A_OPP_FAILED; clock_run_locked(0);
                 snprintf(G.why, sizeof G.why, S2AL(@"onphonePack.fail.stage").UTF8String, s2a_onphone_pack_stage_name(s).UTF8String, why[0] ? why : "?");
-                save_job_locked(); notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
+                save_job_locked(); write_state_locked("fail"); notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
                 if (scoped) [scoped stopAccessingSecurityScopedResource];
                 bg_after_pack(NULL);
                 return NULL;
@@ -623,6 +685,7 @@ static void *runner(void *a) {
         plog("🟢 出好了：%s（%s），用时 %.0f 秒，全单 phys_footprint 峰值 %.1f MB%s%s", G.name, G.gid, G.elapsed_acc, G.peak / 1048576.0, G.note[0] ? "；" : "", G.note);
         { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); keep_job_logs(j); [NSFileManager.defaultManager removeItemAtPath:j error:nil]; pthread_mutex_lock(&g_mu); }
         char done_gid[sizeof G.gid]; snprintf(done_gid, sizeof done_gid, "%s", G.gid);
+        write_state_locked("ok");
         notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
         if (scoped) [scoped stopAccessingSecurityScopedResource];
         bg_after_pack(done_gid);
@@ -630,7 +693,7 @@ static void *runner(void *a) {
     cancelled:
         G.state = S2A_OPP_CANCELLING; notify_locked(1);
         { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); keep_job_logs(j); [NSFileManager.defaultManager removeItemAtPath:j error:nil]; pthread_mutex_lock(&g_mu); }
-        G.state = S2A_OPP_CANCELLED; clock_run_locked(0); plog("已取消：工作目录已删（段「%s」）", ST[G.stage].key);
+        G.state = S2A_OPP_CANCELLED; clock_run_locked(0); plog("已取消：工作目录已删（段「%s」）", ST[G.stage].key); write_state_locked("cancelled");
         for (int i = 0; i < S2A_OPP_COUNT; i++) if (G.status[i] == S2A_OPP_ST_RUNNING) G.status[i] = S2A_OPP_ST_TODO;   // 没做完的段不再显示进行中
         notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
         if (scoped) [scoped stopAccessingSecurityScopedResource];
@@ -664,10 +727,12 @@ static int launch_locked(const char *work, const char *keys, s2a_opp_cb cb, void
     [NSFileManager.defaultManager createDirectoryAtPath:@(G.job) withIntermediateDirectories:YES attributes:nil error:nil];
     prepare_job_files(); save_job_locked(); clock_run_locked(1);
     char model[64] = "?"; size_t ml = sizeof model; sysctlbyname("hw.machine", model, &ml, NULL, 0);
-    plog("==== 开始：原件 %s，机型 %s，物理内存 %.0f MB，phys_footprint %.1f MB，可用 %.1f MB；Python 段见 py.log", G.src, model,
+    if (!G.run_id[0]) snprintf(G.run_id, sizeof G.run_id, "%08x%08x", (unsigned)time(NULL), arc4random());   // 老续跑标记里没有单号：这次补一个
+    plog("==== 开始（单号 %s）：原件 %s，机型 %s，物理内存 %.0f MB，phys_footprint %.1f MB，可用 %.1f MB；Python 段见 py.log", G.run_id, G.src, model,
          NSProcessInfo.processInfo.physicalMemory / 1048576.0, footprint() / 1048576.0, os_proc_available_memory() / 1048576.0);
+    write_state_locked("running");
     pthread_t th;
-    if (spawn16(&th, runner, NULL)) { G.active = 0; G.state = S2A_OPP_FAILED; return -1; }
+    if (spawn16(&th, runner, NULL)) { G.active = 0; G.state = S2A_OPP_FAILED; write_state_locked("fail"); return -1; }
     pthread_detach(th);
     if (!pthread_create(&th, NULL, sampler, NULL)) pthread_detach(th);
     notify_locked(1);
@@ -681,6 +746,7 @@ int s2a_onphone_pack_start(const char *src, const void *bm, size_t bmn, const ch
         if (G.active || load_job(job)) { pthread_mutex_unlock(&g_mu); return -1; }
         [NSFileManager.defaultManager removeItemAtPath:job error:nil];   // 没有续跑标记的残留（上一单写了一半）
         memset(G.status, 0, sizeof G.status); G.stage = 0; G.elapsed_acc = 0; G.s7_keys = 0; G.total_shown = 0; G.gid[0] = G.name[0] = G.version[0] = G.note[0] = G.degrade[0] = 0;
+        snprintf(G.run_id, sizeof G.run_id, "%08x%08x", (unsigned)time(NULL), arc4random());   // 新单新号（续跑沿用 job.json 里的）
         snprintf(G.src, sizeof G.src, "%s", src); snprintf(G.src_name, sizeof G.src_name, "%s", @(src).lastPathComponent.UTF8String);
         G.bookmark = bm && bmn ? [NSData dataWithBytes:bm length:bmn] : nil;
         [NSFileManager.defaultManager createDirectoryAtPath:@(work) withIntermediateDirectories:YES attributes:nil error:nil];
@@ -722,6 +788,7 @@ void s2a_onphone_pack_cancel(void) {
     G.state = S2A_OPP_CANCELLED;
     for (int i = 0; i < S2A_OPP_COUNT; i++) if (G.status[i] == S2A_OPP_ST_RUNNING) G.status[i] = S2A_OPP_ST_TODO;
     if (!g_log && G.work[0]) open_log(G.work, 0);   // 冷启动后放弃上次的活：本次进程还没开过本单日志，接着写 pack.log
+    if (G.run_id[0]) write_state_locked("cancelled");   // 放弃的是有单号的那单：终态落 cancelled
     pthread_mutex_unlock(&g_mu);
     if (job) { [NSFileManager.defaultManager removeItemAtPath:job error:nil]; plog("放弃上次的活：工作目录已删"); }
 }

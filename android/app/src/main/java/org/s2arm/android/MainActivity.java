@@ -56,6 +56,7 @@ public class MainActivity extends Activity
     private LegacyTextInput legacyTextInput;
     private DguardNotice dguardNotice;
     private FrameRateOverlay frameRate;
+    private FrameLayout.LayoutParams fpsLayout;   // 位置取偏好 display/fps_pos（#2993），边距随系统栏 / 刘海
     private TextView games;
     private boolean gameMode;
     // Accessed only on the Activity main thread. A recreated Activity shares the process observation.
@@ -90,7 +91,7 @@ public class MainActivity extends Activity
     private static final String VULKAN_DIRECT_EXTRA = "s2arm.experimental_vulkan_direct";
     /** Extras a running Activity handles in onNewIntent (requestOrientation / requestDebugLifecycle / updateFrameRate). */
     private static final java.util.Set<String> CONTROL_EXTRAS = new java.util.HashSet<>(java.util.Arrays.asList(
-        "s2arm.finish", "s2arm.fps", "s2arm.orientation", "s2arm.panel", "s2arm.touchpad", "s2arm.touchlog", "s2arm.gamemap",
+        "s2arm.finish", "s2arm.fps", "s2arm.fps_pos", "s2arm.orientation", "s2arm.panel", "s2arm.touchpad", "s2arm.touchlog", "s2arm.gamemap",
         DebugEnvironment.EXTRA, "s2arm.experimental_touch", "s2arm.release_stall_ms", "s2arm.stop_stall_ms", "s2arm.request_stop",
         GameActivity.ICON_RESUME_EXTRA));
     /** NativeBridge.load succeeded; otherwise the Activity only shows why, and nothing native runs. */
@@ -147,6 +148,8 @@ public class MainActivity extends Activity
     private SystemPowerSampler powerSampler;   // #48 A5：应用内电池净放电读数（仅游戏局）
     private PowerStateSampler powerState;      // #48 P8：热状态 / 省电模式进共用降档接缝（仅游戏局）
     private android.window.OnBackInvokedCallback gameBackCallback;
+    private final BackExitGuard backExitGuard = new BackExitGuard();
+    private android.widget.Toast backExitToast;
     /** #48 A3+A4：直连刷新率投票 + 省电档限帧；只有 :game 会话（gameMode）才起轮询。 */
     private SystemTuning systemTuning;
 
@@ -280,7 +283,7 @@ public class MainActivity extends Activity
         if (!debugPanel) panel.setVisibility(android.view.View.GONE);
         // Views whose layout, touch or timer paths call native code (TouchPadView: onSizeChanged -> relayout ->
         // touchViewportRevoke; FrameRateOverlay: gamePresentCount) exist only when the library is loaded.
-        FrameLayout.LayoutParams fpsLayout = new FrameLayout.LayoutParams(
+        fpsLayout = new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
             android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL);
         if (runtimeLoaded) {
@@ -356,8 +359,7 @@ public class MainActivity extends Activity
             if (ingameButtons != null) ingameButtons.setInsets(windowInsets[0], windowInsets[1]);
             if (warmLayout != null) warmLayout.topMargin = windowInsets[1] + Math.round(8 * getResources().getDisplayMetrics().density);
             if (warmNotice != null) warmNotice.setLayoutParams(warmLayout);
-            fpsLayout.topMargin = windowInsets[1];
-            if (frameRate != null) frameRate.setLayoutParams(fpsLayout);
+            placeFrameRate();
             publishSurface();   // insets are part of the window state the renderer sees
             return insets;
         });
@@ -900,6 +902,8 @@ public class MainActivity extends Activity
     }
     @Override protected void onPause() {
         resumed = false;
+        backExitGuard.reset();
+        if (backExitToast != null) { backExitToast.cancel(); backExitToast = null; }
         markSession(false);
         if (gameAudioFocus != null) gameAudioFocus.pause();
         if (legacyTextInput != null) legacyTextInput.pause();
@@ -1132,7 +1136,25 @@ public class MainActivity extends Activity
             if ("on".equals(value) || "off".equals(value))
                 prefs.edit().putBoolean("fps", "on".equals(value)).apply();
         }
+        if (intent != null && intent.hasExtra("s2arm.fps_pos")) {   // 0 上中 / 1 左上 / 2 右上 / 3 左下 / 4 右下，同库页位置下拉
+            String value = intent.getStringExtra("s2arm.fps_pos");
+            if (value != null && value.matches("[0-4]")) prefs.edit().putInt("fps_pos", Integer.parseInt(value)).apply();
+        }
         frameRate.setEnabledForGame(gameMode && prefs.getBoolean("fps", false));
+        placeFrameRate();
+    }
+
+    // FPS 浮层停靠（#2993）：上中 / 四角，偏好 display/fps_pos；只让开系统栏 / 刘海所在那两边
+    private void placeFrameRate() {
+        if (fpsLayout == null) return;
+        int pos = PerfBrief.position(getSharedPreferences("display", MODE_PRIVATE).getInt("fps_pos", PerfBrief.POS_TOP));
+        fpsLayout.gravity = FrameRateOverlay.gravity(pos);
+        boolean bottom = PerfBrief.atBottom(pos);
+        fpsLayout.topMargin = bottom ? 0 : windowInsets[1];
+        fpsLayout.bottomMargin = bottom ? windowInsets[3] : 0;
+        fpsLayout.leftMargin = pos == PerfBrief.POS_TOP_START || pos == PerfBrief.POS_BOTTOM_START ? windowInsets[0] : 0;
+        fpsLayout.rightMargin = pos == PerfBrief.POS_TOP_END || pos == PerfBrief.POS_BOTTOM_END ? windowInsets[2] : 0;
+        if (frameRate != null) frameRate.setLayoutParams(fpsLayout);
     }
 
     /** 安卓只走直连（与 iOS 对齐）：不给、auto、direct 都按直连（2）起。
@@ -1355,6 +1377,15 @@ public class MainActivity extends Activity
     //   对话框（金手指、触屏菜单、报修）有自己的窗口，返回先落在对话框上，不会到这里
     private void onGameBack() {
         if (touchPad != null && touchPad.editing()) { endTouchEdit(); loadTouchLayout(); return; }
+        if (gameStopping) return;
+        if (!backExitGuard.onBack(android.os.SystemClock.elapsedRealtime())) {
+            if (backExitToast != null) backExitToast.cancel();
+            backExitToast = android.widget.Toast.makeText(
+                this, R.string.game_back_confirm, android.widget.Toast.LENGTH_SHORT);
+            backExitToast.show();
+            return;
+        }
+        if (backExitToast != null) { backExitToast.cancel(); backExitToast = null; }
         stopGame("back requested", true);
     }
 
@@ -1877,6 +1908,9 @@ public class MainActivity extends Activity
         return (source & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
             || (source & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
     }
+    // 只收手柄 / 摇杆来源的键（其余照交系统，系统返回走上面登记的 OnBackInvokedCallback / onBackPressed）：手柄的 BACK 键是一颗游戏按键，
+    //   按 BackExitGuard.padBackBit 映射成 B 或吞掉，不是导航返回，lint 的 GestureBackNavigation 在这里不适用
+    @android.annotation.SuppressLint("GestureBackNavigation")
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         if (!controller(event.getSource()) || !resumed) return super.dispatchKeyEvent(event);
         int bit;
@@ -1899,6 +1933,13 @@ public class MainActivity extends Activity
             case KeyEvent.KEYCODE_DPAD_UP: bit = 13; break;
             case KeyEvent.KEYCODE_DPAD_RIGHT: bit = 14; break;
             case KeyEvent.KEYCODE_DPAD_DOWN: bit = 15; break;
+            case KeyEvent.KEYCODE_BACK: {   // 手柄的返回键不走「再按一次退出」（BackExitGuard.padBackBit）
+                InputDevice pad = event.getDevice();
+                boolean[] hasB = pad != null ? pad.hasKeys(KeyEvent.KEYCODE_BUTTON_B) : new boolean[] {false};
+                bit = BackExitGuard.padBackBit(hasB.length > 0 && hasB[0]);
+                if (bit < 0) return true;
+                break;
+            }
             default: return super.dispatchKeyEvent(event);
         }
         if (event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_START) watchStartHold(event);

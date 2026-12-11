@@ -616,11 +616,15 @@ void s2a_ios_game_data_lost(const char *why) {
 // 初启失败页的原因句（12-02 起改走字符串表 initFail.*，六种界面语言；原先 C 层递中文原宏、只有中英两份）：按 C 层给的码 id 取句。
 //   码 id → 键的归类登记在 launchers/shared/experience.v1.json init_fail_page.codes，check_experience.py 核这里每个码 id 与键都在。
 //   地址空间不够那两类带两个数（have = 这次给了多少、need = 这款要多少，MB）：两个都有就用带数字的句子（「只有 X MB、这款要 Y MB」），否则用不带数字的
+// 弱链接[lab]：s2a_iml_third_party（ios/iml_text.m；输入工作台不编它，取不到按通用措辞）
+int s2a_iml_third_party(void) __attribute__((weak_import));   // ios/iml_text.m：第三方 / 通配描述文件重签（描述文件 App ID 与包名不符）→ .thirdParty 措辞（输入工作台工程没链它：照旧通用措辞）
 static NSString *init_fail_reason(NSString *cid, unsigned long long need_mb, unsigned long long have_mb) {
     NSString *have = [NSString stringWithFormat:@"%llu", have_mb], *need = [NSString stringWithFormat:@"%llu", need_mb];
     BOOL nums = need_mb && have_mb;
-    if ([cid isEqualToString:@"device_address_space_iml"])
-        return nums ? [NSString stringWithFormat:S2AL(@"initFail.reason.deviceIml.numbers"), have, need] : S2AL(@"initFail.reason.deviceIml");
+    if ([cid isEqualToString:@"device_address_space_iml"]) {
+        if (!s2a_iml_third_party || !s2a_iml_third_party()) return nums ? [NSString stringWithFormat:S2AL(@"initFail.reason.deviceIml.numbers"), have, need] : S2AL(@"initFail.reason.deviceIml");
+        return nums ? [NSString stringWithFormat:S2AL(@"initFail.reason.deviceIml.numbers.thirdParty"), have, need] : S2AL(@"initFail.reason.deviceIml.thirdParty");   // 第三方 / 通配描述文件重签：首句直接点名
+    }
     if ([cid isEqualToString:@"device_address_space"])
         return nums ? [NSString stringWithFormat:S2AL_TV(@"initFail.reason.device.numbers"), have, need] : S2AL_TV(@"initFail.reason.device");
     if ([cid isEqualToString:@"session_ctrl"]) return S2AL(@"initFail.reason.runtime");
@@ -739,7 +743,7 @@ void s2a_ios_qprompt(int kind, int secs) {   // 文案 维护者 11-02 定：「
     });
 }
 // 资源导入期间不让系统自动锁屏（锁屏后 App 被挂起、解包停住）；任意线程可调
-// 保持亮屏按原因记（#1199）：1 = 游戏库后台解开资源包，2 = 游戏画面在前台。任一原因在就不自动锁屏，都没了才交还系统。
+// 保持亮屏按原因记（#1199）：1 = 游戏库后台解开资源包，2 = 游戏画面在前台，4 = 手机出包在跑（12-11，onphone_pack_ui.m）。任一原因在就不自动锁屏，都没了才交还系统。
 //   原先只有解包一个原因、开关直接写，玩的时候没人开（过场 / 接外接屏时 iPhone 照样自动锁）；两个原因各管各的，解包结束不会把游戏中的亮屏关掉。
 //   App 退到后台时系统本来就不因它亮着；切回游戏它还在、接着生效。主机和原生手游的做法，不另设开关
 static int g_awake_mask;
@@ -750,6 +754,7 @@ static void s2a_ios_awake_set(int bit, int on) {
     });
 }
 void s2a_ios_keep_awake(int on) { s2a_ios_awake_set(1, on); }
+void s2a_ios_pack_awake(int on) { s2a_ios_awake_set(4, on); }   // 手机出包在跑（不管出包页开没开）
 // 根控制器共用方向 / 铰链 / 分屏区域；游戏层、触点、宽屏都读 play_layout 的同一份区域（屏幕比例与外接屏比例见 ios/play_layout.m screen_ratio）。
 id s2a_ios_ext_register(UIViewController *vc);   // extdisplay.m：登记外接屏场景配件（iOS 27 起系统靠它才给外接屏场景）
 @interface S2AGameVC : S2APlayViewController
@@ -1025,6 +1030,20 @@ static void brightness_hold(UIScreen *scr, double b) {
                                                 usingBlock:^(NSNotification *n) { (void)n; brightness_check(scr); }];
 }
 #endif
+// 起局套亮度（#1369）：玩家设置里的「画面亮度」由 settings.m 在起游戏时（host_run → s2a_ios_load_graphics_settings）才导出成 S2A_BRIGHTNESS，
+//   而建场景（scene:willConnectToSession）读它在那之前——玩家设置从来没在起局生效，只有启动环境直接带它（能耗测试）的才生效。
+//   导出之后由 host_run 调这里，在主线程设亮度并开保持；建场景时已按启动环境设过（g_bright_target ≥ 0）就不再设一遍
+void s2a_ios_brightness_start(void) {
+#if !TARGET_OS_TV
+    const char *e = getenv("S2A_BRIGHTNESS"); double b = e && *e ? atof(e) : -1;
+    if (!(b >= 0 && b <= 1)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_bright_target >= 0) return;
+        UIScreen *scr = UIScreen.mainScreen;
+        scr.brightness = b; LOG("屏幕亮度设为 %.2f（S2A_BRIGHTNESS，起局）", b); brightness_hold(scr, b); g_brightness = scr.brightness;
+    });
+#endif
+}
 // 收局 / 心跳都打：「亮度保持：设定 0.50，实际最小 0.50 最大 0.50，重设 N 次」（没设 S2A_BRIGHTNESS 不打）
 void s2a_brightness_hold_log(void) {
     if (g_bright_target < 0) return;
@@ -1225,9 +1244,20 @@ int s2a_shell_game_sign_state(const char *gid) {
     g_sign_cache[@(gid)] = @[@(mt), @(g_cert_gen), @(rj != nil), @(st)];
     return st;
 }
+// 出包末尾预建开局管线（ios/onphone_pack.m stage_prebuild）把本进程绑定到那一款：图形层已按它建了设备、读了映射表、开了归档（一进程一款，
+//   同开局之后）。只在还没开过局、没绑过别款时绑上（回 0）；同一款再绑也回 0。出包线程调，主线程读：先写号再置标记
+static char g_bound_gid[17]; static _Atomic int g_bound;
+int s2a_app_bind_game(const char *gid) {
+    if (atomic_load(&g_game_picked)) return 1;
+    if (atomic_load(&g_bound)) return strcmp(g_bound_gid, gid) ? 1 : 0;
+    snprintf(g_bound_gid, sizeof g_bound_gid, "%s", gid); atomic_store(&g_bound, 1);
+    LOG("游戏库：本进程已为 %s 预建开局管线，同一进程只开这一款", gid);
+    return 0;
+}
 static void library_play_go(const char *gid, S2ASceneDelegate *sd) {
-    if (atomic_load(&g_game_picked)) {
-        LOG("游戏库：同一进程第二次 Play %s，拒绝（一进程一款）", gid);
+    if (atomic_load(&g_game_picked) || (atomic_load(&g_bound) && strcmp(g_bound_gid, gid))) {
+        if (atomic_load(&g_game_picked)) LOG("游戏库：同一进程第二次 Play %s，拒绝（一进程一款）", gid);
+        else LOG("游戏库：本进程已为 %s 预建开局管线，Play %s 拒绝（一进程一款）", g_bound_gid, gid);
         top_alert(sd.window, S2AL(@"app.library.reopen.title"), S2AL(@"app.library.reopen.message")); return;
     }
 #if !TARGET_OS_TV
