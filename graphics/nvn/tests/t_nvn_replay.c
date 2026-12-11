@@ -88,6 +88,11 @@ void rp_test_scalar_lookup(int sampler) { if (g_count_scalar) g_scalar_lookup[sa
 static int g_flag_ds_none = -1;   // --ds-none 档设 1：开关 nvk_ds_none（鸿蒙产品缺省开；其余档取代码缺省 0，ds_none_on 进程内只读一次）
 static int g_flag_ts_true = -1;   // 用例设：开关 nvk_ts_true（-1 = 缺省，同代码缺省：开）
 static int g_test_idle_split, g_test_split_override = -1;
+// 取视图备忘两路 / 沿用开关的代码缺省（替身被问到时记下）：用例没设 T_VIEW_WAYS / T_VIEW_REUSE 时按代码缺省算期望，不在用例里另写一份缺省
+//   （#2893 把两路改缺省 2、沿用改缺省 1 后，t_view_ways 仍按直接映射期望「16 次全未中」，含它的树上必红，门禁误当偶发）
+static int g_vw_dflt = -1, g_vr_dflt = -1;
+static int vw_eff(void) { const char *e = getenv("T_VIEW_WAYS"); return e ? atoi(e) : g_vw_dflt == 2 ? 2 : 1; }
+static int vr_eff(void) { const char *e = getenv("T_VIEW_REUSE"); return e ? atoi(e) : g_vr_dflt > 0 ? g_vr_dflt : 0; }
 int nvn_plat_flag(const char *name, int dflt) {
     if (g_test_split_override >= 0 && !strcmp(name, "nvk_split")) return g_test_split_override;
     if (g_test_idle_split && !strcmp(name, "nvk_split_idle")) return 1;
@@ -131,8 +136,8 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_thin_clear")) return 1;   // 薄通道 b 的机制用例照开着跑（同 S2Harmony 整套环境）；安卓产品缺省 NVK_THIN_CLEAR_DEFAULT = 0 不受影响
     if (!strcmp(name, "nvk_view_memo")) { const char *e = getenv("T_VIEW_MEMO"); return e ? atoi(e) : dflt; }   // 整套用例可在取视图备忘开 / 关两档各跑一遍
     if (!strcmp(name, "nvk_bind_part")) { const char *e = getenv("T_BIND_PART"); return e ? atoi(e) : dflt; }   // 2 = 沿用项再按原路构造一遍逐项比对
-    if (!strcmp(name, "nvk_view_memo_ways")) { const char *e = getenv("T_VIEW_WAYS"); return e ? atoi(e) : dflt; }   // 2 = 两路组相联：整套用例照跑，取到的视图与直接映射相同
-    if (!strcmp(name, "nvk_view_reuse")) { const char *e = getenv("T_VIEW_REUSE"); return e ? atoi(e) : dflt; }   // 2 = 沿用一次、按原路再取一次逐次比对：整套用例跑一遍，期望不一致 0 次
+    if (!strcmp(name, "nvk_view_memo_ways")) { g_vw_dflt = dflt; const char *e = getenv("T_VIEW_WAYS"); return e ? atoi(e) : dflt; }   // 2 = 两路组相联：整套用例照跑，取到的视图与直接映射相同
+    if (!strcmp(name, "nvk_view_reuse")) { g_vr_dflt = dflt; const char *e = getenv("T_VIEW_REUSE"); return e ? atoi(e) : dflt; }   // 2 = 沿用一次、按原路再取一次逐次比对：整套用例跑一遍，期望不一致 0 次
     if (!strcmp(name, "nvk_ub_fill_steal")) return g_flag_ub_steal < 0 ? dflt : g_flag_ub_steal;
     if (!strcmp(name, "nvk_ub_opt")) return g_flag_ub_opt < 0 ? dflt : g_flag_ub_opt;
     if (!strcmp(name, "nvk_split_pass")) return g_flag_split_pass < 0 ? dflt : g_flag_split_pass;
@@ -5430,13 +5435,14 @@ static void t_draw_tex_lib_fallback(int target, int format, int lib_cls, int act
 void rp_view_reuse_stats(uint64_t w[3]); void rp_res_tex_gone(uint64_t serial);
 static nvn_gpu_view vr_get(int id) { return rp_view_by_id_decl(id, NVN_TEXTURE_TARGET_2D + 1, 0, 0, &g_fake_cmd, NULL); }
 static void t_view_reuse(void) {
-    const char *on = getenv("T_VIEW_REUSE"); const int m = on ? atoi(on) : 0, memo = getenv("T_VIEW_MEMO") && atoi(getenv("T_VIEW_MEMO"));
+    const int memo = getenv("T_VIEW_MEMO") && atoi(getenv("T_VIEW_MEMO"));
     nvn_be_sub_begin(); res_fresh(); nvn_unimpl_reset(); nvn_be_set_tex_pool_n(0);
     rp_view_pin_begin();
     uint64_t s0[3], s1[3];
     tex_t a = mk_tex(8501, 0x10000, NVN_FORMAT_RGBA8, 16, 16, 1, 0), b = mk_tex(8502, 0x30000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
     nvn_be_reg_tex(40, &a, NULL); nvn_be_reg_tex(41, &b, NULL);
     nvn_gpu_view va = vr_get(40); CHECK(va && vr_get(40) == va && vr_get(41) != va);
+    const int m = vr_eff();   // 取过视图后替身已记下代码缺省
     // ① 采样器登记、别的号登记、别的序号新建，都不该动 40 号：仍是同一个，且（开 1、备忘开时）是沿用的
     vr_get(40); rp_view_reuse_stats(s0);
     samp_par sp; memset(&sp, 0, sizeof sp); nvn_be_reg_samp(60, &sp); nvn_be_reg_samp(60, &sp);
@@ -5556,7 +5562,7 @@ static void t_samp_memo_narrow(void) {
 void rp_view_memo_way2(uint64_t *n); void rp_view_memo_stats(uint64_t *hit, uint64_t *miss);
 static void t_view_ways(void) {
     { extern void rp_hot_test_claim(void); rp_hot_test_claim(); }   // nvk_hot_cheap 开着（T_HOT=1）时测试线程认定为回放属主：命中计数走属主那份，下面按读数核两份相加
-    const int memo = getenv("T_VIEW_MEMO") && atoi(getenv("T_VIEW_MEMO")), ways = getenv("T_VIEW_WAYS") ? atoi(getenv("T_VIEW_WAYS")) : 1, nr = getenv("T_VIEW_REUSE") ? atoi(getenv("T_VIEW_REUSE")) : 0;
+    const int memo = getenv("T_VIEW_MEMO") && atoi(getenv("T_VIEW_MEMO"));
     nvn_be_sub_begin(); res_fresh(); nvn_unimpl_reset(); nvn_be_set_tex_pool_n(0);
     rp_view_pin_begin();
     // 找三个号：直接映射落同一格 h（键里 dtt = 2D + 1、dcls = 0，同 vr_get）
@@ -5569,6 +5575,7 @@ static void t_view_ways(void) {
     // 先把三个号的存储都建出来（第一次取会新建存储、动代号，那次不记进备忘），之后代号不再动
     for (int r = 0; r < 2; r++) for (int k = 0; k < 3; k++) (void)vr_get(ids[k]);
     nvn_gpu_view v0 = vr_get(ids[0]), v1 = vr_get(ids[1]); CHECK(v0 && v1 && v0->of != v1->of);
+    const int ways = vw_eff(), nr = vr_eff();   // 热身取过后替身已记下代码缺省
     uint64_t h_a, m_a, h_b, m_b, w_a, w_b;
     rp_view_memo_stats(&h_a, &m_a); rp_view_memo_way2(&w_a);
     for (int k = 0; k < 8; k++) { CHECK(vr_get(ids[0]) == v0); CHECK(vr_get(ids[1]) == v1); }
