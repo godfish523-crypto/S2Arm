@@ -87,6 +87,7 @@ void rp_test_scalar_lookup(int sampler) { if (g_count_scalar) g_scalar_lookup[sa
 #endif
 static int g_flag_ds_none = -1;   // --ds-none 档设 1：开关 nvk_ds_none（鸿蒙产品缺省开；其余档取代码缺省 0，ds_none_on 进程内只读一次）
 static int g_flag_ts_true = -1;   // 用例设：开关 nvk_ts_true（-1 = 缺省，同代码缺省：开）
+static int g_flag_report_ts_no_flush = -1;   // 用例设：开关 nvk_report_ts_no_flush（-1 = 缺省，同代码缺省：开）
 static int g_test_idle_split, g_test_split_override = -1;
 int nvn_plat_flag(const char *name, int dflt) {
     if (g_test_split_override >= 0 && !strcmp(name, "nvk_split")) return g_test_split_override;
@@ -105,6 +106,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_linear_upload")) { g_lup_dflt = dflt; return g_flag_linear_upload < 0 ? dflt : g_flag_linear_upload; }
     if (!strcmp(name, "nvk_gwp_seq")) { const char *e = getenv("T_GWP"); return e ? atoi(e) : dflt; }
     if (!strcmp(name, "nvk_ts_true")) return g_flag_ts_true < 0 ? dflt : g_flag_ts_true;
+    if (!strcmp(name, "nvk_report_ts_no_flush")) return g_flag_report_ts_no_flush < 0 ? dflt : g_flag_report_ts_no_flush;
     if (!strcmp(name, "nvk_buf_dirtylog")) return g_flag_buf_dirtylog < 0 ? dflt : g_flag_buf_dirtylog;
     if (!strcmp(name, "nvk_land_noresync")) return g_flag_land_noresync < 0 ? dflt : g_flag_land_noresync;
     if (!strcmp(name, "pool_stats")) return g_flag_pool_stats;
@@ -4848,6 +4850,80 @@ static void q_env(stream *s) {
     p_viewports *vp = put(s, OP_VIEWPORTS, sizeof *vp); vp->n = 1; vp->v[0][2] = 64; vp->v[0][3] = 36;
 }
 static void q_draw(stream *s) { p_draw *d = put(s, OP_DRAW, sizeof *d); d->prim = 4; d->count = 3; d->instances = 1; }
+
+static void t_report_ts_no_flush(void) {
+    // 校准时间戳（NVN_GPU_CAP_REPORT_TIMESTAMP，dev == 0）路径：
+    // 缺省 nvk_report_ts_no_flush=1 时 post_report 不强制 rp_pass_flush（不把挂起清除逼成纯清除通道、不切开已开的渲染通道）；
+    // 设为 0 时退回旧 rp_pass_flush 行为以供 ABBA 对照；无后续绘制时提交末仍须落地挂起清除。
+    for (int mode = 0; mode < 2; mode++) {
+        // mode 0: 缺省开（-1）；mode 1: 显式关（0，ABBA 旧路径）
+        const int expect_no_flush = mode == 0;
+        g_flag_report_ts_no_flush = expect_no_flush ? -1 : 0;
+
+        // ① 挂起颜色清除 + OP_REPORT_COUNTER(TIMESTAMP) + 绘制：开时挂起清除折进绘制通道（1 通道 LOAD_CLEAR）；关时先拆纯清除通道（2 通道）
+        pass_fresh(); g_caps_extra = NVN_GPU_CAP_REPORT_TIMESTAMP; g_ts_calls = 0;
+        const int d0 = g_gdraws;
+        tex_t col = mk_tex(791, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+        uint64_t rec[2] = {99, 99};
+        stream s = {0}; q_env(&s); put_set_rt(&s, &col, NULL);
+        p_clear_color *cc = put(&s, OP_CLEAR_COLOR, sizeof *cc);
+        cc->index = 0; cc->mask = 0xf; cc->rgba[0] = 0.25f; cc->rgba[1] = 0.5f; cc->rgba[2] = 0.75f; cc->rgba[3] = 1.0f;
+        ts_report(&s, rec);
+        q_draw(&s); end(&s);
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_ts_calls == 1 && rec[0] == 110 && rec[1] == 110 && g_gdraws - d0 == 1 && nvn_unimpl_kinds() == 0);
+        if (expect_no_flush) {
+            CHECK(g_npd == 1 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR && g_pd[0].color[0].clear.f[0] == 0.25f);
+        } else {
+            CHECK(g_npd == 2 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR && g_pd[1].color[0].load == NVN_GPU_LOAD_LOAD);
+        }
+
+        // ② 已开通道内插 OP_REPORT_COUNTER(TIMESTAMP_TOP) + 第二笔绘制：开时不切通道（1 通道 2 笔）；关时切开（2 通道）
+        pass_fresh(); g_caps_extra = NVN_GPU_CAP_REPORT_TIMESTAMP; g_ts_calls = 0;
+        const int d1 = g_gdraws;
+        uint64_t rec_top[2] = {77, 77};
+        stream s2 = {0}; q_env(&s2); put_set_rt(&s2, &col, NULL);
+        q_draw(&s2);
+        { uint64_t tp = NVN_COUNTER_TYPE_TIMESTAMP_TOP, ad = (uint64_t)(uintptr_t)rec_top;
+          uint8_t *r = put(&s2, OP_REPORT_COUNTER, 16); memcpy(r, &tp, 8); memcpy(r + 8, &ad, 8); }
+        q_draw(&s2); end(&s2);
+        submit1(&s2); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_ts_calls == 1 && rec_top[0] == 110 && rec_top[1] == 110 && g_gdraws - d1 == 2 && nvn_unimpl_kinds() == 0);
+        CHECK(g_npd == (expect_no_flush ? 1 : 2));
+    }
+
+    // ③ 挂起颜色清除 + OP_REPORT_COUNTER(TIMESTAMP) + 无后续绘制：提交末仍由 rp_pass_flush_submit 落地（绝不丢清除）
+    g_flag_report_ts_no_flush = -1;
+    pass_fresh(); g_caps_extra = NVN_GPU_CAP_REPORT_TIMESTAMP; g_ts_calls = 0;
+    tex_t col2 = mk_tex(792, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    uint64_t rec_tail[2] = {55, 55};
+    stream s3 = {0}; q_env(&s3); put_set_rt(&s3, &col2, NULL);
+    p_clear_color *cc3 = put(&s3, OP_CLEAR_COLOR, sizeof *cc3);
+    cc3->index = 0; cc3->mask = 0xf; cc3->rgba[0] = 0.5f; cc3->rgba[3] = 1.0f;
+    ts_report(&s3, rec_tail);
+    end(&s3);
+    submit1(&s3); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_npd == 1 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR && g_pd[0].color[0].clear.f[0] == 0.5f);
+    CHECK(g_ts_calls == 1 && rec_tail[0] == 110 && rec_tail[1] == 110 && nvn_unimpl_kinds() == 0);
+
+    // ④ 挂起颜色+深度清除 + TIMESTAMP + 绘制 + TIMESTAMP_TOP：整段只开 1 个通道，双清除折入且双时间戳顺序回写
+    pass_fresh(); g_caps_extra = NVN_GPU_CAP_REPORT_TIMESTAMP; g_ts_calls = 0;
+    tex_t ds = mk_tex(793, 0x10000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+    uint64_t rec_a[2] = {0, 0}, rec_b[2] = {0, 0};
+    stream s4 = {0}; q_env(&s4); put_set_rt(&s4, &col2, &ds);
+    p_clear_color *cc4 = put(&s4, OP_CLEAR_COLOR, sizeof *cc4); cc4->index = 0; cc4->mask = 0xf; cc4->rgba[1] = 0.75f;
+    p_clear_ds *cd4 = put(&s4, OP_CLEAR_DS, sizeof *cd4); cd4->depth_mask = 1; cd4->depth = 1.0f; cd4->stencil_mask = 0xff; cd4->stencil = 0;
+    ts_report(&s4, rec_a);
+    q_draw(&s4);
+    { uint64_t tp = NVN_COUNTER_TYPE_TIMESTAMP_TOP, ad = (uint64_t)(uintptr_t)rec_b;
+      uint8_t *r = put(&s4, OP_REPORT_COUNTER, 16); memcpy(r, &tp, 8); memcpy(r + 8, &ad, 8); }
+    end(&s4);
+    submit1(&s4); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_npd == 1 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR && g_pd[0].depth.load == NVN_GPU_LOAD_CLEAR);
+    CHECK(g_ts_calls == 2 && rec_a[0] == 110 && rec_b[0] == 120 && nvn_unimpl_kinds() == 0);
+
+    g_flag_report_ts_no_flush = -1; g_caps_extra = 0; pass_fresh(); nvn_unimpl_reset();
+}
 // 每笔绘制要看的开关在开提交、换目标时读一次，不按笔读：同一组目标画 4 笔和画 40 笔，读的次数相同。
 // 中途改开关：下一次提交 / 换目标起生效（鸿蒙的开关是起局时的环境变量，安卓 setprop 本来也有 250 毫秒的缓存，没有用例或诊断在一次提交里切换）。
 static int hot_flag_reads(int draws) {
@@ -12555,6 +12631,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--cbuf-device-range")) { t_cbuf_device_range(); printf("CBUF range: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--ds-none")) { g_flag_ds_none = 1; t_ds_next_stale_clear(); printf("ds none: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--sync-mid")) { t_sync_mid(); printf("sync mid: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+    if (argc > 1 && !strcmp(argv[1], "--report-ts-no-flush")) { t_report_ts_no_flush(); printf("report ts no flush: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--sync-reuse")) { t_sync_reuse_after_gpu_write(); printf("sync reuse: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--mirror-disjoint")) { t_mirror_disjoint(); printf("mirror disjoint: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--pass-plan")) {
@@ -12692,6 +12769,7 @@ int main(int argc, char **argv) {
     t_pipeline_ds_dirty_inpass();
     t_report_counter();
     t_report_position();
+    t_report_ts_no_flush();
     t_depth_ro_to_write();
     t_occlusion();
     t_occl_report_without_reset();
