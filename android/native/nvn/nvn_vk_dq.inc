@@ -143,6 +143,38 @@ enum { DQS_SLEEP, DQS_TMO, DQS_TMO_WORK, DQS_WAKE, DQS_DRAIN_WAIT, DQS_DRAIN_NS,
 static uint64_t g_dq_st[DQS_N];
 #define DQ_ST(i, v) do { if (atomic_load_explicit(&g_dq_stat, memory_order_relaxed)) __atomic_fetch_add(&g_dq_st[i], (uint64_t)(v), __ATOMIC_RELAXED); } while (0)
 static uint64_t dq_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+// 长帧绑定/DQ 伴随行（开关 nvk_hitch_log，vk_dq_init 锁存）：关着时热路仅 1 次 relaxed 读、零 clock_gettime。
+static _Atomic int g_dq_hitch_log;
+static _Atomic uint64_t g_dq_fr_ring_wait_ns, g_dq_fr_ring_wait_n;
+static _Atomic uint64_t g_dq_fr_drain_wait_ns, g_dq_fr_drain_wait_n;
+static _Atomic uint64_t g_dq_fr_op_ns[OP_N], g_dq_fr_op_cnt[OP_N];
+static void dq_hitch_reset(void) {
+    atomic_store_explicit(&g_dq_fr_ring_wait_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_dq_fr_ring_wait_n, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_dq_fr_drain_wait_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_dq_fr_drain_wait_n, 0, memory_order_relaxed);
+    for (int i = 0; i < OP_N; i++) {
+        atomic_store_explicit(&g_dq_fr_op_ns[i], 0, memory_order_relaxed);
+        atomic_store_explicit(&g_dq_fr_op_cnt[i], 0, memory_order_relaxed);
+    }
+}
+static DQ_U void dq_hitch_take(uint64_t *rw_ns, uint64_t *rw_n, uint64_t *dw_ns, uint64_t *dw_n,
+                               uint64_t op_ns[OP_N], uint64_t op_cnt[OP_N]) {
+    const uint64_t rns = atomic_exchange_explicit(&g_dq_fr_ring_wait_ns, 0, memory_order_relaxed);
+    const uint64_t rn  = atomic_exchange_explicit(&g_dq_fr_ring_wait_n, 0, memory_order_relaxed);
+    const uint64_t dns = atomic_exchange_explicit(&g_dq_fr_drain_wait_ns, 0, memory_order_relaxed);
+    const uint64_t dn  = atomic_exchange_explicit(&g_dq_fr_drain_wait_n, 0, memory_order_relaxed);
+    if (rw_ns) *rw_ns = rns;
+    if (rw_n) *rw_n = rn;
+    if (dw_ns) *dw_ns = dns;
+    if (dw_n) *dw_n = dn;
+    for (int i = 0; i < OP_N; i++) {
+        const uint64_t ons = atomic_exchange_explicit(&g_dq_fr_op_ns[i], 0, memory_order_relaxed);
+        const uint64_t oc  = atomic_exchange_explicit(&g_dq_fr_op_cnt[i], 0, memory_order_relaxed);
+        if (op_ns) op_ns[i] = ons;
+        if (op_cnt) op_cnt[i] = oc;
+    }
+}
 // 等待分布读数（同样 nvk_diag 的 GPUTIME 位 开着才计）：两张直方图——
 //   睡着后的等活：录制线程睡着期间，第一条被发布的记录从发布到它醒来开始录的间隔（叫醒、定时醒、调度的全部等待；录制线程醒着时发布的记录没有「睡」带来的等待，不计）；
 //   清空等待：vk_dq_drain 从进来到队列清空的时长（回放线程在这段时间里干等）。
@@ -178,7 +210,9 @@ static void vk_dq_drain(void) {
     if (!g_dq_ring) return;
     uint64_t w = atomic_load(&g_dq_pub);   // 到此刻已经写完的记录（原文在自旋锁里读写位置；这里读已发布的位置，免得开关关着时每个调用都过一次锁。别的线程正写到一半的那条不算，它那次调用还没返回）
     if (atomic_load_explicit(&g_dq_rd, memory_order_acquire) >= w) return;
-    const uint64_t t0 = atomic_load_explicit(&g_dq_stat, memory_order_relaxed) ? dq_now_ns() : 0;
+    const int st_on = atomic_load_explicit(&g_dq_stat, memory_order_relaxed);
+    const int hl_on = atomic_load_explicit(&g_dq_hitch_log, memory_order_relaxed);
+    const uint64_t t0 = (st_on || hl_on) ? dq_now_ns() : 0;
     __atomic_fetch_add(&g_dq_drains, 1, __ATOMIC_RELAXED); dq_wake();
     if (atomic_load_explicit(&g_dq_opt, memory_order_relaxed)) {
         for (int i = 0; i < 64 && atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w; i++) dq_cpu_pause();
@@ -195,7 +229,11 @@ static void vk_dq_drain(void) {
                 (unsigned long long)w, (unsigned long long)atomic_load(&g_dq_pub), (unsigned long long)rd, cur, cur < OP_N ? g_dq_names[cur] : "?"); } }
     atomic_fetch_sub(&g_dq_draining, 1); pthread_mutex_unlock(&g_dq_mu);
 done:
-    if (t0) { const uint64_t ns = dq_now_ns() - t0; DQ_ST(DQS_DRAIN_WAIT, 1); DQ_ST(DQS_DRAIN_NS, ns); dq_hist_add(g_dq_hd, &g_dq_hd_max, ns); }
+    if (t0) {
+        const uint64_t ns = dq_now_ns() - t0;
+        if (st_on) { DQ_ST(DQS_DRAIN_WAIT, 1); DQ_ST(DQS_DRAIN_NS, ns); dq_hist_add(g_dq_hd, &g_dq_hd_max, ns); }
+        if (hl_on) { atomic_fetch_add_explicit(&g_dq_fr_drain_wait_ns, ns, memory_order_relaxed); atomic_fetch_add_explicit(&g_dq_fr_drain_wait_n, 1, memory_order_relaxed); }
+    }
 }
 static void *dq_rec_begin(uint32_t op, VkCommandBuffer cb, size_t n) {   // room for a record with n bytes after its header
     size_t need = (sizeof(dq_rec_hdr) + n + 15) & ~(size_t)15;   // 16-byte records: the ring's end always has room for a whole header
@@ -205,20 +243,34 @@ static void *dq_rec_begin(uint32_t op, VkCommandBuffer cb, size_t n) {   // room
     // 上次 acquire 到的读位置只会落后。按它算还有空间时不必读另一核的缓存行。
     // 保留两个环满循环的原文和缩进，供覆盖等待及唤醒的变异用例使用。
     if (off + need > dq_RING) {   // the rest of the ring is skipped
-        if (__builtin_expect(g_dq_w + (dq_RING - off) - g_dq_rd_cached > dq_RING, 0)) { for (int sp_ = 0; g_dq_w + (dq_RING - off) - atomic_load_explicit(&g_dq_rd, memory_order_acquire) > dq_RING; sp_++) {
+        if (__builtin_expect(g_dq_w + (dq_RING - off) - g_dq_rd_cached > dq_RING, 0)) {
+            const uint64_t rw0_ = (__builtin_expect(atomic_load_explicit(&g_dq_hitch_log, memory_order_relaxed), 0) &&
+                                   g_dq_w + (dq_RING - off) - atomic_load_explicit(&g_dq_rd, memory_order_acquire) > dq_RING) ? dq_now_ns() : 0;
+        for (int sp_ = 0; g_dq_w + (dq_RING - off) - atomic_load_explicit(&g_dq_rd, memory_order_acquire) > dq_RING; sp_++) {
             dq_wake();
             if (atomic_load_explicit(&g_dq_opt, memory_order_relaxed) && sp_ < 32) dq_cpu_pause();
             else sched_yield();
         }
+            if (rw0_) {
+                atomic_fetch_add_explicit(&g_dq_fr_ring_wait_ns, dq_now_ns() - rw0_, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_dq_fr_ring_wait_n, 1, memory_order_relaxed);
+            }
             g_dq_rd_cached = atomic_load_explicit(&g_dq_rd, memory_order_acquire);
         }
         dq_rec_hdr *h = (dq_rec_hdr *)(g_dq_ring + off); h->op = OP_WRAP; h->size = (uint32_t)(dq_RING - off); g_dq_w += dq_RING - off; atomic_store_explicit(&g_dq_pub, g_dq_w, memory_order_release); off = 0;
     }
-    if (__builtin_expect(g_dq_w + need - g_dq_rd_cached > dq_RING, 0)) { for (int sp_ = 0; g_dq_w + need - atomic_load_explicit(&g_dq_rd, memory_order_acquire) > dq_RING; sp_++) {
+    if (__builtin_expect(g_dq_w + need - g_dq_rd_cached > dq_RING, 0)) {
+        const uint64_t rw1_ = (__builtin_expect(atomic_load_explicit(&g_dq_hitch_log, memory_order_relaxed), 0) &&
+                               g_dq_w + need - atomic_load_explicit(&g_dq_rd, memory_order_acquire) > dq_RING) ? dq_now_ns() : 0;
+    for (int sp_ = 0; g_dq_w + need - atomic_load_explicit(&g_dq_rd, memory_order_acquire) > dq_RING; sp_++) {
         dq_wake();
         if (atomic_load_explicit(&g_dq_opt, memory_order_relaxed) && sp_ < 32) dq_cpu_pause();
         else sched_yield();
     }
+        if (rw1_) {
+            atomic_fetch_add_explicit(&g_dq_fr_ring_wait_ns, dq_now_ns() - rw1_, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_dq_fr_ring_wait_n, 1, memory_order_relaxed);
+        }
         g_dq_rd_cached = atomic_load_explicit(&g_dq_rd, memory_order_acquire);
     }
     dq_rec_hdr *h = (dq_rec_hdr *)(g_dq_ring + off); h->op = op; h->size = (uint32_t)need; h->cb = cb;
@@ -289,15 +341,16 @@ static _Atomic uint64_t g_fill_seq, g_fill_done;
 //     ① 核心 rp_ub_fill_fence 返回时，相交的每一笔的读来源都 happens-before 核心随后改来源的写（内容是填充那一刻的）；
 //     ② 录制线程推进 g_fill_done 与之后的提交（vkEndCommandBuffer 先清空队列）都在拷贝之后，GPU 读上传片时内容已在；
 //     ③ 槽里的 d / s / n 由生产者在 release 存 (票号, 0) 之前写，代拷方 CAS 成功（acquire）后读，录制线程只用记录里自己那份。
-enum { FILL_TAB = 1024, FILL_TODO = 0, FILL_BUSY = 1, FILL_DONE = 2 };   // FILL_TAB 是 2 的幂
+enum { FILL_TAB_BASE = 1024, FILL_TAB = 2048, FILL_TODO = 0, FILL_BUSY = 1, FILL_DONE = 2 };   // FILL_TAB 是 2 的幂（Step 2D10-B1 扩窗至 2048，nvk_bind_dq_headroom=0 退回 1024）
 #define FILL_W(seq, st) ((uint64_t)(seq) << 2 | (uint64_t)(st))
 typedef struct { _Atomic uint64_t w; void *d; const void *s; uint64_t n; } dq_fill_slot;
 static dq_fill_slot g_fill_tab[FILL_TAB];
+static uint32_t g_fill_mask = FILL_TAB - 1;   // vk_dq_init 锁存（队列已空）：nvk_bind_dq_headroom=1 → 2047，=0 → 1023
 #ifndef DQ_FILL_REC_HOOK
 #define DQ_FILL_REC_HOOK(a) ((void)0)   // 用例钩子：录制线程认领了一笔、开拷之前（宿主用例在这里停住录制线程，造「录制线程正在拷」）
 #endif
 static void dq_fill_run(const a_memfill *a) {   // 录制线程
-    _Atomic uint64_t *w = &g_fill_tab[a->seq & (FILL_TAB - 1)].w;
+    _Atomic uint64_t *w = &g_fill_tab[a->seq & g_fill_mask].w;
     uint64_t e = FILL_W(a->seq, FILL_TODO);
     if (atomic_compare_exchange_strong_explicit(w, &e, FILL_W(a->seq, FILL_BUSY), memory_order_acquire, memory_order_acquire)) {
         DQ_FILL_REC_HOOK(a);
@@ -314,7 +367,7 @@ static void dq_fill_run(const a_memfill *a) {   // 录制线程
 // 让票号 t 这一笔拷完（生产者）。返回 0 = 早已拷完；1 = 本线程拷的；2 = 录制线程正在拷，等它拷完
 static int dq_fill_take(uint64_t t) {
     if (!t || atomic_load_explicit(&g_fill_done, memory_order_acquire) >= t) return 0;
-    dq_fill_slot *sl = &g_fill_tab[t & (FILL_TAB - 1)];
+    dq_fill_slot *sl = &g_fill_tab[t & g_fill_mask];
     uint64_t e = FILL_W(t, FILL_TODO);
     if (atomic_compare_exchange_strong_explicit(&sl->w, &e, FILL_W(t, FILL_BUSY), memory_order_acquire, memory_order_acquire)) {
         memcpy(sl->d, sl->s, (size_t)sl->n);
@@ -414,6 +467,15 @@ static void dq_leave_capacity(void *unused) {
     if (s2a_capacity_leave) s2a_capacity_leave(1);
 }
 #endif
+static void dq_run_timed(const dq_rec_hdr *h) {
+    const uint64_t t0 = dq_now_ns();
+    dq_run(h);
+    const uint64_t dt = dq_now_ns() - t0;
+    if (h->op < OP_N) {
+        atomic_fetch_add_explicit(&g_dq_fr_op_ns[h->op], dt, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_dq_fr_op_cnt[h->op], 1, memory_order_relaxed);
+    }
+}
 static void *dq_recorder_main(void *arg) {
     (void)arg; 
 #ifdef __ANDROID__
@@ -454,7 +516,19 @@ static void *dq_recorder_main(void *arg) {
             }
         }
         stage_mark recording = stage_enter(WD_RECORD);
-        if (atomic_load_explicit(&g_dq_opt, memory_order_relaxed)) {
+        if (__builtin_expect(atomic_load_explicit(&g_dq_hitch_log, memory_order_relaxed), 0)) {
+            unsigned nrec_ = 0;
+            const int opt_ = atomic_load_explicit(&g_dq_opt, memory_order_relaxed);
+            while (r != pub) {
+                const dq_rec_hdr *h = (const dq_rec_hdr *)(g_dq_ring + r % dq_RING);
+                atomic_store_explicit(&g_dq_cur_op, h->op, memory_order_relaxed);
+                dq_run_timed(h);
+                r += h->size;
+                if (opt_) { if ((++nrec_ & 15u) == 0u) atomic_store_explicit(&g_dq_rd, r, memory_order_release); }
+                else atomic_store(&g_dq_rd, r);
+            }
+            if (opt_) atomic_store_explicit(&g_dq_rd, r, memory_order_seq_cst);
+        } else if (atomic_load_explicit(&g_dq_opt, memory_order_relaxed)) {
             unsigned nrec_ = 0;
             while (r != pub) {
                 const dq_rec_hdr *h = (const dq_rec_hdr *)(g_dq_ring + r % dq_RING);
@@ -484,7 +558,7 @@ static DQ_U uint64_t vk_dq_fill(void *d, const void *s, uint64_t n) {
     if (!a) { memcpy(d, s, (size_t)n); return 0; }
     const uint64_t seq = atomic_load_explicit(&g_fill_seq, memory_order_relaxed) + 1;   // 自旋锁里：按记录顺序递增
     atomic_store_explicit(&g_fill_seq, seq, memory_order_relaxed);
-    dq_fill_slot *sl = &g_fill_tab[seq & (FILL_TAB - 1)];
+    dq_fill_slot *sl = &g_fill_tab[seq & g_fill_mask];
     const uint64_t ow = atomic_load_explicit(&sl->w, memory_order_acquire);
     if ((ow >> 2) && (ow & 3) != FILL_DONE) dq_fill_take(ow >> 2);   // 槽里的旧票号还没拷完（录制线程落后 FILL_TAB 笔以上）：先让它拷完再复用
     sl->d = d; sl->s = s; sl->n = n;
@@ -791,6 +865,10 @@ static void vk_dq_init(VkDevice dev) {
     r_vkCmdDrawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)vkGetDeviceProcAddr(dev, "vkCmdDrawIndexedIndirectCountKHR");
     dq_tune();   // 每次开会话都读
     atomic_store_explicit(&g_dq_stat, diag_on(NVN_DIAG_GPUTIME), memory_order_relaxed);
+    if (g_dq_ring) vk_dq_drain();   // 会话重开前清空队列，确保改 g_fill_mask / g_dq_hitch_log 时无在途记录
+    g_fill_mask = nvn_plat_flag("nvk_bind_dq_headroom", 1) ? (FILL_TAB - 1) : (FILL_TAB_BASE - 1);
+    atomic_store_explicit(&g_dq_hitch_log, nvn_plat_flag("nvk_hitch_log", 0) != 0, memory_order_relaxed);
+    dq_hitch_reset();
     if (g_dq_ring) return;   // 会话重开：队列和线程沿用
     uint8_t *ring = malloc(dq_RING);
     if (!ring) { VKLOG("【红】两级回放：队列内存分配失败，回放线程自己录"); return; }
@@ -831,6 +909,8 @@ static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkFreeDescriptorSets(VkDevice d, Vk
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkResetDescriptorPool(VkDevice d, VkDescriptorPool p, VkDescriptorPoolResetFlags f) { vk_dq_drain(); return vkResetDescriptorPool(d, p, f); }
 
 uint64_t nvn_vk_dbg_dq_recs(void) { return __atomic_load_n(&g_dq_recs, __ATOMIC_RELAXED); }   // 用例读：至今交给录制线程的调用数
+uint32_t nvn_vk_dbg_dq_fill_tab(void) { return g_fill_mask + 1u; }   // 用例读：当前会话 FILL_TAB 有效槽数（2048 或 1024）
+int nvn_vk_dbg_dq_hitch_on(void) { return atomic_load_explicit(&g_dq_hitch_log, memory_order_relaxed); }
 uint64_t nvn_vk_dbg_dq_stat(int i) { return i >= 0 && i < DQS_N ? __atomic_load_n(&g_dq_st[i], __ATOMIC_RELAXED) : 0; }   // 用例读：等活读数（见 DQS_*；nvk_diag 的 GPUTIME 位 开着才计）
 int nvn_vk_dbg_dq_thread_cpu_ns(uint64_t *ns) {   // 用例读：录制线程至今用掉的 CPU 纳秒（没起来返回 -1）
     clockid_t cid; struct timespec ts;

@@ -404,7 +404,7 @@ int nvn_be_link_wait_tick(int vsyncs, uint64_t timeout_ns) { (void)vsyncs; (void
 void nvn_be_ub_present(double iv_ms) { (void)iv_ms; }
 
 // ---------- 会话 ----------
-void nvn_be_begin_session(void) {}
+void nvn_be_begin_session(void) { (void)rp_draw_prewarm_c1(); }
 int nvn_be_request_stop(void) { return 0; }
 int nvn_be_drain_session(void) { nvn_be_finish(); return 0; }
 void rp_exec_reset(void);

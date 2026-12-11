@@ -48,6 +48,8 @@ static uint64_t g_tc_wall0, g_tc_cpu0;                           // 上一次上
 static uint64_t g_tc_wall, g_tc_cpu, g_tc_n, g_tc_cross;          // 窗口累计：同线程样本的墙钟、CPU、样本数；跨线程样本数
 // 弱链接[replay]：nvn_gpu_gputime_win_take（后端调试读数 nvk_diag 的 GPUTIME 位 的窗口累计：GPU 段内纳秒 / 段间空着纳秒 / 段数，取走清零）
 void nvn_gpu_gputime_win_take(uint64_t out[3]) __attribute__((weak));
+// 弱链接[replay]：nvn_gpu_hitch_dq_take（长帧绑定/DQ 伴随行：仅 nvk_hitch_log=1 时每帧取走后端 DQ/staging 增量并清零，format=1 格式化输出）
+int nvn_gpu_hitch_dq_take(char *out, size_t cap, uint64_t ubf_steal_n, uint64_t ubf_steal_b, int format) __attribute__((weak));
 static uint64_t tc_thread_cpu_ns(void) { struct timespec t; return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) ? 0 : (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
 static nvn_gpu_surface g_surf; static int g_hz;
@@ -100,6 +102,10 @@ int rp_hitch_mp_breakdown_line(char *b, size_t n, const nvn_dirty_mp_breakdown *
                     (unsigned long long)d->widen_skip_cool, (unsigned long long)d->widen_skip_alias,
                     (unsigned long long)d->widen_bad_hits);
 }
+static int g_hitch_hl = -1, g_hitch_hms = -1;
+#ifdef S2A_TEST_BIND_DQ_HEADROOM
+void rp_present_test_hitch_reset(void) { g_gap_last = 0; g_hitch_hl = -1; g_hitch_hms = -1; }
+#endif
 static void frame_gap_note(void) {
     uint64_t now = plat_now_ns(), d = g_gap_last ? now - g_gap_last : 0; g_gap_last = now;
     if (!d) return;
@@ -111,10 +117,9 @@ static void frame_gap_note(void) {
     // 长帧日志（缺省关，排查顿卡时开）：一次超过 80 毫秒就把上一帧的账打出来——回放花了多久、画了多少笔、提交几次，
     // 以及本帧回放各分项花在哪（分项账见 rp_exec.c「逐帧分项账」；每帧只取一次、取即清零）。
     // 开关与逐帧分项账共用 rp_fr_perf_on() 缓存的那一个值（nvk_hitch_log）。
-    static int hl = -1;
     uint64_t ex = 0, dr = 0, sb = 0; rp_frame_take(&ex, &dr, &sb);   // 每帧都取（不清账时相邻两帧会累加，读数会虚高）
-    if (hl < 0) hl = rp_fr_perf_on();
-    if (hl) {
+    if (g_hitch_hl < 0) g_hitch_hl = rp_fr_perf_on();
+    if (g_hitch_hl) {
         uint64_t fr[RP_FR_N]; rp_fr_perf_take(fr);   // 本帧分项：与回放账同一个帧边界，每帧只取一次
         fr[RP_FR_PLC] = plc_save_ns_frame();          // 管线缓存写盘：后端统计项的帧差分
         nvn_dirty_mp_breakdown mp_delta = {0};
@@ -139,8 +144,8 @@ static void frame_gap_note(void) {
             }
             g_mp_bd_last = cur; g_mp_bd_init = 1;
         }
-        static int hms = -1; if (hms < 0) { hms = nvn_plat_flag("nvk_hitch_ms", 80); if (hms < 1) hms = 80; }   // 长帧日志的门槛（毫秒，缺省 80）：查 25–30 毫秒级的顿卡时调低
-        if (d > (uint64_t)hms * 1000000ull) {
+        if (g_hitch_hms < 0) { g_hitch_hms = nvn_plat_flag("nvk_hitch_ms", 80); if (g_hitch_hms < 1) g_hitch_hms = 80; }   // 长帧日志的门槛（毫秒，缺省 80）：查 25–30 毫秒级的顿卡时调低
+        if (d > (uint64_t)g_hitch_hms * 1000000ull) {
             char lb[768];
             rp_hitch_line(lb, sizeof lb, d, ex, dr, sb, fr);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "present", lb);
@@ -149,6 +154,13 @@ static void frame_gap_note(void) {
                 rp_hitch_mp_breakdown_line(mpb, sizeof mpb, &mp_delta);
                 nvn_plat_log(NVN_PLAT_LOG_INFO, "present", mpb);
             }
+            if (nvn_gpu_hitch_dq_take) {
+                char db[512];
+                if (nvn_gpu_hitch_dq_take(db, sizeof db, fr[RP_FR_UBF_STEAL_N], fr[RP_FR_UBF_STEAL_B], 1) > 0)
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "present", db);
+            }
+        } else if (nvn_gpu_hitch_dq_take) {
+            nvn_gpu_hitch_dq_take(NULL, 0, 0, 0, 0);   // 正常帧清零后端帧级 DQ/staging 增量，不滞留到下一长帧
         }
     }
 }

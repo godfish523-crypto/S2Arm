@@ -1085,9 +1085,13 @@ static int alloc_copy(nvn_gpu_cmd c, uint64_t n, const void *src, nvn_gpu_slice 
 //       一台骁龙 8 至尊版手机上（洞内走动，每帧）改内存前要等约 260 次，原先每次都等录制线程把这一笔前面排着的绘制记录全录完，
 //       游戏线程 15.1% 耗在等待；代拷只付这一笔自己的 memcpy。代拷只保证这一笔，所以要对每一笔相交的都做，不能只管最新那笔。
 //   关（0）：原来的做法，等最新一条相交的票号（nvn_gpu_arena_fill_wait 保证更旧的随之做完）。
-enum { UBF_MIN = 256, UBF_N = 256, UBF_HOT_N = 128 };
+enum { UBF_MIN = 256, UBF_N_BASE = 256, UBF_N = 1024, UBF_HOT_N = 128 };
 static struct { uint64_t lo, hi, t; } g_ubf[UBF_N];   // 交出去的填充：来源区间与票号，按交出顺序环形存放（票号递增）；代拷 / 等过的那条把区间清空（hi = lo）
-static uint32_t g_ubf_w; static uint64_t g_ubf_done, g_ubf_top_t;   // 交出去的条数；已知填完的最大票号；最新一笔入队票号（快退用）
+static uint32_t g_ubf_w, g_ubf_cap; static uint64_t g_ubf_done, g_ubf_top_t;   // 交出去的条数 / 当前会话窗口（1024 或 256）；已知填完的最大票号；最新一笔入队票号（快退用）
+static uint32_t ubf_cap(void) {
+    if (!g_ubf_cap) g_ubf_cap = nvn_plat_flag("nvk_bind_dq_headroom", 1) ? UBF_N : UBF_N_BASE;
+    return g_ubf_cap;
+}
 // 热覆写 UBO 页预测表（4 KiB 粒度）：同一页被 OP_UPDATE_UB 撞车代拷/等待 >= 2 次后，后续直接走就地 alloc_copy，
 // 消除高频就地改写环形 UBO 造成的无效异步 OP_FILL 入队、自旋锁竞争与录制线程空解包；冷流式 UBO 仍保持全异步卸载。
 static struct { uint64_t page; uint8_t hits; } g_ubf_hot[UBF_HOT_N];
@@ -1125,8 +1129,9 @@ void rp_ub_fill_fence(uint64_t addr, uint64_t len) {
     const uint64_t hi = addr + len;
     const int steal = ubf_steal_on();
     int hit = 0;
-    for (uint32_t k = 0; k < UBF_N && k < g_ubf_w; k++) {   // 从新往旧：票号递增，遇到水位以下的，更旧的也都填完了
-        const uint32_t i = (g_ubf_w - 1 - k) % UBF_N;
+    const uint32_t cap = ubf_cap();
+    for (uint32_t k = 0; k < cap && k < g_ubf_w; k++) {   // 从新往旧：票号递增，遇到水位以下的，更旧的也都填完了
+        const uint32_t i = (g_ubf_w - 1 - k) & (cap - 1);
         if (g_ubf[i].t <= g_ubf_done) break;
         if (!(g_ubf[i].lo < hi && addr < g_ubf[i].hi)) continue;
         ubf_hot_note(g_ubf[i].lo);
@@ -1145,7 +1150,8 @@ static int alloc_fill(nvn_gpu_cmd c, uint64_t n, const void *src, nvn_gpu_slice 
     if (!nvn_gpu_ok(rc) || !sl->cpu) { arena_fail_detail(rc, &err, n); return 0; }
     const uint64_t t = nvn_gpu_arena_fill(c, sl, src, n);
     if (t) {
-        const uint32_t i = g_ubf_w++ % UBF_N;
+        const uint32_t cap = ubf_cap();
+        const uint32_t i = g_ubf_w++ & (cap - 1);
         if (g_ubf[i].t > g_ubf_done) {   // 表满：挤掉的那条必须已经填完，否则相交的写就漏等了
             if (ubf_steal_on()) ubf_take(i); else g_ubf_done = nvn_gpu_arena_fill_wait(g_ubf[i].t);
         }
@@ -1196,11 +1202,12 @@ static int slc_get_x(nvn_gpu_cmd c, uint64_t k0, uint64_t k1, const void *src, n
 static int slc_get(nvn_gpu_cmd c, uint64_t k0, uint64_t k1, const void *src, nvn_gpu_slice *sl) { return slc_get_x(c, k0, k1, src, sl, 0); }
 
 // 着色器自带常量段（NVN_RB_C1）常驻 GPU slab：内容恒定，避免每段每帧重复落暂存区
-enum { C1_SLAB_BYTES = 4 * 1024 * 1024, C1_MAP_N = 1024 };
+enum { C1_SLAB_BYTES = 4 * 1024 * 1024, C1_PREWARM_TOUCH_BYTES = 1 * 1024 * 1024, C1_MAP_N = 1024 };
 static nvn_gpu_buf g_c1_slab;
 static uint8_t *g_c1_slab_cpu;
 static uint64_t g_c1_slab_off;
 static int g_c1_slab_failed;
+static int g_c1_slab_prewarmed;
 static struct {
     const struct rp_prog *pg;
     const uint8_t *src;
@@ -1210,9 +1217,38 @@ static struct {
 } g_c1_map[C1_MAP_N];
 static void c1_slab_reset(void) {
     if (g_c1_slab) { nvn_gpu_buf_release(g_c1_slab, NULL, NULL); g_c1_slab = NULL; }
-    g_c1_slab_cpu = NULL; g_c1_slab_off = 0; g_c1_slab_failed = 0;
+    g_c1_slab_cpu = NULL; g_c1_slab_off = 0; g_c1_slab_failed = 0; g_c1_slab_prewarmed = 0;
     memset(g_c1_map, 0, sizeof g_c1_map);
 }
+int rp_draw_prewarm_c1(void) {
+    if (!nvn_plat_flag("nvk_bind_dq_headroom", 1) || !nvn_plat_flag("nvk_stg_pretouch", 1)) return 0;
+    if (g_c1_slab && g_c1_slab_cpu) {
+        if (!g_c1_slab_prewarmed && g_c1_slab_off == 0) {
+            volatile uint8_t *p = g_c1_slab_cpu;
+            for (uint64_t o = 0; o < C1_PREWARM_TOUCH_BYTES; o += 4096) p[o] = 0;
+            g_c1_slab_prewarmed = 1;
+        }
+        return 1;
+    }
+    nvn_gpu_buf buf = NULL;
+    nvn_gpu_err err = {0};
+    if (!nvn_gpu_ok(nvn_gpu_buf_create(C1_SLAB_BYTES, NVN_GPU_MEM_SHARED, NULL, &buf, &err)) || !buf)
+        return 0;   // 预热期 OOM 绝不置 g_c1_slab_failed，绘制期恢复后照常懒建
+    uint8_t *cpu = nvn_gpu_buf_cpu(buf);
+    if (!cpu) { nvn_gpu_buf_release(buf, NULL, NULL); return 0; }
+    volatile uint8_t *p = cpu;
+    for (uint64_t o = 0; o < C1_PREWARM_TOUCH_BYTES; o += 4096) p[o] = 0;   // 每 4 KiB 轻触 1 字节，提前落物理页
+    g_c1_slab = buf;
+    g_c1_slab_cpu = cpu;
+    g_c1_slab_off = 0;
+    g_c1_slab_failed = 0;
+    g_c1_slab_prewarmed = 1;
+    return 1;
+}
+#ifdef S2A_TEST_BIND_DQ_HEADROOM
+int rp_draw_test_c1_prewarmed(void) { return g_c1_slab_prewarmed; }
+uint32_t rp_draw_test_ubf_cap(void) { return ubf_cap(); }
+#endif
 static int c1_slab_get(const struct rp_prog *pg, int pi, const uint8_t *src, uint32_t raw_len, uint32_t len, nvn_gpu_slice *sl) {
     if (!src || !raw_len || !len || len < raw_len || len > 256 * 1024 || g_c1_slab_failed) return 0;
     if (!g_c1_slab) {
@@ -4694,7 +4730,7 @@ done:
 }
 
 void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = g_draws; if (skips) *skips = g_skips; }
-void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; c1_slab_reset(); g_prebind.cmd = NULL; g_land_bound = -1; rp_access_reset(&g_compute_access); g_compute_access_on = -1; g_ndispatch_access = 0; g_caps_ok = 0; g_ubf_w = 0; g_ubf_done = 0; g_ubf_top_t = 0; memset(g_ubf, 0, sizeof g_ubf); memset(g_ubf_hot, 0, sizeof g_ubf_hot); g_ubf_steal = -1; g_arena_reason_n = 0; g_arena_reason_full = 0; rp_peek_reset(); g_misc_fast = -1; g_ib_c.ok = 0; g_sup_c.ok = 0;   // 会话重开：能力表重新取
+void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; c1_slab_reset(); g_prebind.cmd = NULL; g_land_bound = -1; rp_access_reset(&g_compute_access); g_compute_access_on = -1; g_ndispatch_access = 0; g_caps_ok = 0; g_ubf_w = 0; g_ubf_cap = 0; g_ubf_done = 0; g_ubf_top_t = 0; memset(g_ubf, 0, sizeof g_ubf); memset(g_ubf_hot, 0, sizeof g_ubf_hot); g_ubf_steal = -1; g_arena_reason_n = 0; g_arena_reason_full = 0; rp_peek_reset(); g_misc_fast = -1; g_ib_c.ok = 0; g_sup_c.ok = 0;   // 会话重开：能力表重新取
     g_hist_on = nvn_plat_flag("nvk_dump", 0) != 0; g_hist_n = 0;   // 调试历史：会话开始按 nvk_dump 定；旧的绘制历史不跨会话
 
     g_spill_on = -1; g_spill_said = 0;

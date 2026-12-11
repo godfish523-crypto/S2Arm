@@ -489,6 +489,8 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/tex1_fast_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/dirty_fast_clear_mutation_test.py"
 # Step 2D8-C2：冷池加保护自适应前瞻窗（nvk_dirty_rearm_win）+ MP_FAULT/PROACTIVE 瞬时退避 + 三类 mp 分账（含 ASan/UBSan + 5 变异负控）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/dirty_rearm_win_mutation_test.py"
+# 绑定热路径 UBO 异步填充槽扩容、C1 预热与长帧分账：5 组点变异各撤一处必红（纯宿主 C + ASan/UBSan）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_dq_headroom_mutation_test.py"
 # 原创 Maxwell 经生产请求、真实编译器与生产结果解析；GPU 像素由 Vulkan 门禁另验。
 s2a_gate_step "$PY" "$android_dir/tests/gs_compiler_chain_test.py"
 # 细分请求保留 GS 空槽，用真实统一编译器生成并装载 TCS/TES。

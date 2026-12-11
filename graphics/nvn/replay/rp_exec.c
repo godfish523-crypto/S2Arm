@@ -127,6 +127,9 @@ int rp_fr_perf_on(void) { return fr_perf_on(); }
 void rp_fr_perf_take(uint64_t out[RP_FR_N]) {
     for (int i = 0; i < RP_FR_N; i++) out[i] = __atomic_exchange_n(&g_fr_perf[i], 0, __ATOMIC_RELAXED);
 }
+#ifdef S2A_TEST_BIND_DQ_HEADROOM
+void rp_fr_perf_test_reset(void) { g_fr_perf_state = -1; memset(g_fr_perf, 0, sizeof g_fr_perf); }
+#endif
 // RP_PERF_* → 帧级分项：只挑长帧行要的几项；返回 -1 = 这一项不进逐帧账。
 static int fr_slot_of(int i) {
     switch (i) {
@@ -141,6 +144,8 @@ static int fr_slot_of(int i) {
         case RP_PERF_D_DRAW: return RP_FR_DRAW;   // 后端绘制
         case RP_PERF_D_TAIL: return RP_FR_TAIL;   // 收尾
         case RP_PERF_DISP_TOT_NS: return RP_FR_DISP;   // 一次计算派发的整段（不在绘制各步里）
+        case RP_PERF_UBO_FILL_STEAL_N: return RP_FR_UBF_STEAL_N;   // 帧内 UBO 异步填充代拷次数（伴随行「长帧绑定DQ：」，不进主行合计）
+        case RP_PERF_UBO_FILL_STEAL_B: return RP_FR_UBF_STEAL_B;   // 帧内 UBO 异步填充代拷字节（同上）
         default: return -1;
     }
 }

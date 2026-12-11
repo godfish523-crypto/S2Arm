@@ -98,6 +98,11 @@ int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why
         pthread_mutex_unlock(&g_mu);
         return -1;
     }
+    // Step 2D10-B1：与暂存池同节奏预建 C1 常驻 slab 并预触首 1 MiB（弱符号：不链回放层的宿主单测跳过）
+    {
+        extern int rp_draw_prewarm_c1(void) __attribute__((weak));
+        if (rp_draw_prewarm_c1) (void)rp_draw_prewarm_c1();
+    }
 #if NVN_LONGFRAME_DIAG
     nvn_longframe_open();
 #endif
