@@ -18,6 +18,7 @@
 #include <stdatomic.h>
 #include <unistd.h>
 #include <sys/mount.h>
+#include "par_ident.h"   // PAR_SCHEMA：归档格式号（与运行时 warm_done 判首次共用一处，见该文件）
 #include <sys/stat.h>
 #include "dmsh_chain.h"
 
@@ -81,6 +82,8 @@ static void par_check_dead_write(void) {   // 起局（打开归档目录时）�
     if (unlink(path.fileSystemRepresentation) == 0)
         MLOG("【黄】 pipeline archive: removed a .writing marker from an older build (left by any death while writing: a swipe, a memory kill, a suspension kill — not proof of a crash in Metal): writing again; a real crash in the writer is recorded by the crash handler (#756)");
 }
+static _Atomic int g_par_inflight;   // 此刻在 Metal 编译服务里真编的管线条数（本层三处真编 + 混合管线的拉取基础）：查随包拉取基础时取样，看「查」的墙钟在等多深的队列（12-10）
+#define PAR_INFLIGHT(expr) ({ atomic_fetch_add_explicit(&g_par_inflight, 1, memory_order_relaxed); __auto_type _r = (expr); atomic_fetch_sub_explicit(&g_par_inflight, 1, memory_order_relaxed); _r; })
 static _Atomic uint64_t g_par_compiled;   // 真现编的管线条数（不从随包 / 本机归档取；归档关着也计）：加载页剩余时间按它的速率估（loadprog.c）
 static const char *g_par_harvest;                                        // S2A_PSO_HARVEST: the folder the harvest writes into (nvn_pso_harvest); writes at once instead of noting
 static _Atomic uint64_t g_par_hits, g_par_misses, g_par_written, g_par_write_failed, g_par_stale, g_par_ga_removed;
@@ -94,7 +97,7 @@ static _Atomic uint64_t g_par_stamp_dropped;     // 只读计数（单测 t_nvn_
 static _Atomic uint64_t g_par_identity_rebuilt;  // 只读计数（单测 t_nvn_pso_identity ⑧）：身份某字段变了（os / chain / schema / gpu，普通行）一次性重编的条数
 // schema 2（12-10）：键带深度模式（nvn_mtl.m par_rkey / par_mkey）；按旧键写的归档整份作废重编，不留旧键条目
 static NSDictionary *par_identity(id<MTLDevice> dev) {
-    return @{@"schema": @2, @"chain": @DMSH_CHAIN, @"gpu": dev.name ?: @"?", @"os": NSProcessInfo.processInfo.operatingSystemVersionString ?: @"?"};
+    return @{@"schema": @PAR_SCHEMA, @"chain": @DMSH_CHAIN, @"gpu": dev.name ?: @"?", @"os": NSProcessInfo.processInfo.operatingSystemVersionString ?: @"?"};
 }
 static NSString *par_hash(const void *bytes, size_t n) {
     uint8_t d[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(bytes, (CC_LONG)n, d);
@@ -624,7 +627,7 @@ static id<MTLRenderPipelineState> par_mesh_(MTLMeshRenderPipelineDescriptor *m, 
     }
     if (key && g_par_on) par_count(0);
     atomic_fetch_add(&g_par_compiled, 1);   // 真编也计（同 par_render_ / par_compute_）：原先漏了，时之笛首装前缀全是 task / mesh 管线时报「0 really compiled」、③ 先建基础的门槛（≥ 32）永远不到
-    id<MTLRenderPipelineState> ps = [g_dev newRenderPipelineStateWithMeshDescriptor:m options:MTLPipelineOptionNone reflection:nil error:e];
+    id<MTLRenderPipelineState> ps = PAR_INFLIGHT([g_dev newRenderPipelineStateWithMeshDescriptor:m options:MTLPipelineOptionNone reflection:nil error:e]);
     if (ps && key && g_par_on) { if (g_par_harvest) par_write(key, m); else par_note(key, m); }
     return ps;
 }
@@ -730,7 +733,7 @@ static id<MTLRenderPipelineState> par_render_(MTLRenderPipelineDescriptor *d, NS
     }
     if (key && g_par_on) par_count(0);
     atomic_fetch_add(&g_par_compiled, 1);
-    id<MTLRenderPipelineState> ps = [g_dev newRenderPipelineStateWithDescriptor:d error:e];
+    id<MTLRenderPipelineState> ps = PAR_INFLIGHT([g_dev newRenderPipelineStateWithDescriptor:d error:e]);
     if (ps && key && g_par_on && par_write_in_place) { if (g_par_harvest) par_write(key, d); else par_note(key, d); }
     return ps;
 }
@@ -753,7 +756,7 @@ static id<MTLComputePipelineState> par_compute_(id<MTLFunction> fn, NSString *ke
     }
     if (key && g_par_on) par_count(0);
     atomic_fetch_add(&g_par_compiled, 1);
-    id<MTLComputePipelineState> ps = [g_dev newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
+    id<MTLComputePipelineState> ps = PAR_INFLIGHT([g_dev newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e]);
     if (ps && key && g_par_on && par_write_in_place) { if (g_par_harvest) par_write(key, d); else par_note(key, d); }
     return ps;
 }
