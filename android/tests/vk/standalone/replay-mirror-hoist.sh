@@ -53,6 +53,7 @@ for dq in 0 1; do
         fi
     done
 done
+echo '【负对照开始】'
 # 负对照：直写证明恒成立（不看区间）→ direct-overlap 臂第一笔读到新值，必须红在「rendered bytes changed」
 mut="$out/mut"; mkdir -p "$mut"
 sed 's/^static int mirror_direct_ok(const struct mirror \*m, uint64_t lo, uint64_t hi) {$/&\n    (void)m; (void)lo; (void)hi; if (1) return 0;/' "$repo/graphics/nvn/replay/rp_buf.c" > "$mut/rp_buf.c"
@@ -82,4 +83,5 @@ if cmp -s "$repo/graphics/nvn/replay/rp_buf.c" "$mut/rp_buf_rn.c"; then echo '�
         echo "【红】改名负对照没有红在像素上 rc=$rc" >&2; cat "$out/mut_rn.log" >&2; failed=1
     else echo '改名负对照：按预期红（不改指第三笔读到旧值）'; fi
 fi
+echo '【负对照结束】'
 exit "$failed"
