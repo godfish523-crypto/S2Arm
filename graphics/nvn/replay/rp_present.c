@@ -22,6 +22,8 @@
 #include <string.h>
 // 弱链接[replay]：rp_shader_live_compile_take
 #pragma weak rp_shader_live_compile_take
+// 弱链接[replay]：nvn_dirty_mp_breakdown_stats
+#pragma weak nvn_dirty_mp_breakdown_stats
 // 弱链接[replay]：nvn_gpu_seg_cost_take
 void nvn_gpu_seg_cost_take(uint64_t out[8]) __attribute__((weak));   // 后端命令段成本读数（安卓 Vulkan 后端提供；没有就全 0）
 // 弱链接[replay]：nvn_vk_diag_report_window
@@ -80,6 +82,22 @@ static uint64_t plc_save_ns_frame(void) {
     g_plc_ns_last = rd.ns;
     return d;
 }
+static int g_mp_bd_init;
+static nvn_dirty_mp_breakdown g_mp_bd_last;
+int rp_hitch_mp_breakdown_line(char *b, size_t n, const nvn_dirty_mp_breakdown *d) {
+    if (!b || !n || !d) return 0;
+    const uint64_t tot_c = d->rearm_calls + d->fault_calls + d->proact_calls;
+    const uint64_t tot_p = d->rearm_pages + d->fault_pages + d->proact_pages;
+    const uint64_t tot_ns = d->rearm_ns + d->fault_ns + d->proact_ns;
+    return snprintf(b, n, "长帧写保护：mp_n=%llu mp_pg=%llu mp_ms=%.2f (rearm %llu/%.2fms fault %llu/%.2fms proact %llu/%.2fms widen %llu/+%lluchk skip_cool=%llu skip_alias=%llu bad=%llu)",
+                    (unsigned long long)tot_c, (unsigned long long)tot_p, (double)tot_ns / 1e6,
+                    (unsigned long long)d->rearm_calls, (double)d->rearm_ns / 1e6,
+                    (unsigned long long)d->fault_calls, (double)d->fault_ns / 1e6,
+                    (unsigned long long)d->proact_calls, (double)d->proact_ns / 1e6,
+                    (unsigned long long)d->widen_calls, (unsigned long long)d->widen_extra_chunks,
+                    (unsigned long long)d->widen_skip_cool, (unsigned long long)d->widen_skip_alias,
+                    (unsigned long long)d->widen_bad_hits);
+}
 static void frame_gap_note(void) {
     uint64_t now = plat_now_ns(), d = g_gap_last ? now - g_gap_last : 0; g_gap_last = now;
     if (!d) return;
@@ -97,11 +115,38 @@ static void frame_gap_note(void) {
     if (hl) {
         uint64_t fr[RP_FR_N]; rp_fr_perf_take(fr);   // 本帧分项：与回放账同一个帧边界，每帧只取一次
         fr[RP_FR_PLC] = plc_save_ns_frame();          // 管线缓存写盘：后端统计项的帧差分
+        nvn_dirty_mp_breakdown mp_delta = {0};
+        if (nvn_dirty_mp_breakdown_stats) {
+            nvn_dirty_mp_breakdown cur = {0};
+            nvn_dirty_mp_breakdown_stats(&cur);
+            if (g_mp_bd_init) {
+                mp_delta.rearm_calls  = cur.rearm_calls  - g_mp_bd_last.rearm_calls;
+                mp_delta.rearm_pages  = cur.rearm_pages  - g_mp_bd_last.rearm_pages;
+                mp_delta.rearm_ns     = cur.rearm_ns     - g_mp_bd_last.rearm_ns;
+                mp_delta.fault_calls  = cur.fault_calls  - g_mp_bd_last.fault_calls;
+                mp_delta.fault_pages  = cur.fault_pages  - g_mp_bd_last.fault_pages;
+                mp_delta.fault_ns     = cur.fault_ns     - g_mp_bd_last.fault_ns;
+                mp_delta.proact_calls = cur.proact_calls - g_mp_bd_last.proact_calls;
+                mp_delta.proact_pages = cur.proact_pages - g_mp_bd_last.proact_pages;
+                mp_delta.proact_ns    = cur.proact_ns    - g_mp_bd_last.proact_ns;
+                mp_delta.widen_calls        = cur.widen_calls        - g_mp_bd_last.widen_calls;
+                mp_delta.widen_extra_chunks = cur.widen_extra_chunks - g_mp_bd_last.widen_extra_chunks;
+                mp_delta.widen_skip_cool    = cur.widen_skip_cool    - g_mp_bd_last.widen_skip_cool;
+                mp_delta.widen_skip_alias   = cur.widen_skip_alias   - g_mp_bd_last.widen_skip_alias;
+                mp_delta.widen_bad_hits     = cur.widen_bad_hits     - g_mp_bd_last.widen_bad_hits;
+            }
+            g_mp_bd_last = cur; g_mp_bd_init = 1;
+        }
         static int hms = -1; if (hms < 0) { hms = nvn_plat_flag("nvk_hitch_ms", 80); if (hms < 1) hms = 80; }   // 长帧日志的门槛（毫秒，缺省 80）：查 25–30 毫秒级的顿卡时调低
         if (d > (uint64_t)hms * 1000000ull) {
             char lb[768];
             rp_hitch_line(lb, sizeof lb, d, ex, dr, sb, fr);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "present", lb);
+            if (nvn_dirty_mp_breakdown_stats) {
+                char mpb[320];
+                rp_hitch_mp_breakdown_line(mpb, sizeof mpb, &mp_delta);
+                nvn_plat_log(NVN_PLAT_LOG_INFO, "present", mpb);
+            }
         }
     }
 }
@@ -718,4 +763,4 @@ void rp_present_tc_take(uint64_t out[4]) {
 void rp_present_stats(uint64_t *shown, uint64_t *dropped) { pthread_mutex_lock(&g_pmu); if (shown) *shown = g_n_shown; if (dropped) *dropped = g_n_dropped; pthread_mutex_unlock(&g_pmu); }
 void rp_present_reset(void) { atomic_store(&g_adpf_seq, 0);
     pthread_mutex_lock(&g_tc_mu); g_tc_have = 0; g_tc_wall = g_tc_cpu = g_tc_n = g_tc_cross = 0; pthread_mutex_unlock(&g_tc_mu);   // 新会话不与上一局的最后一次上屏配对
-    pthread_mutex_lock(&g_pmu); g_surf = NULL; g_hz = 0; g_ticket = 0; g_n_shown = g_n_dropped = 0; memset(g_shown, 0, sizeof g_shown); memset(&g_fseg, 0, sizeof g_fseg); pthread_mutex_unlock(&g_pmu); }
+    pthread_mutex_lock(&g_pmu); g_surf = NULL; g_hz = 0; g_ticket = 0; g_n_shown = g_n_dropped = 0; g_mp_bd_init = 0; memset(g_shown, 0, sizeof g_shown); memset(&g_fseg, 0, sizeof g_fseg); pthread_mutex_unlock(&g_pmu); }
