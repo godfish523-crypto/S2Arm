@@ -32,6 +32,7 @@
 #include "../../../metal/mtl_slot.h"   // machine-wide Metal client slot
 #include "../../../dsx/gal_colorround.h"   // GAL_PBST_FC0：可编程混合的混合状态函数常量编号（库与宿主的契约）
 #include "nvn_fps.h"
+#include "nvn_land_log.h"   // 回写明细行的打印规则（#3028）
 #include "nvn_link_backoff.h"   // 低频链路档降档退避（link_sync）
 #include "nvn_pass_clears.h"   // 开遍时哪些要清的附件单开一遍清（pass_clears；纯判定）
 #include "nvn_pso_retry.h"   // 编译服务失败的管线重试节奏（pso_get_vs）
@@ -6697,6 +6698,8 @@ static void alias_wb_drain(int wait) {
 //   its next use). Writes in the submission still being recorded cannot be waited for here: those runs stay as before (zero in a GPU texture's fill).
 // DM_NVN_GPU_LAND=0 turns it off (A/B only)
 static uint64_t g_land_calls, g_land_tex, g_land_b, g_land_ns, g_land_left_b, g_land_unreadable_b;
+static land_log_win g_land_log;   // 明细行的打印规则（nvn_land_log.h，#3028）：慢回写按 10 秒窗汇总、破纪录才单打
+static pthread_mutex_t g_land_log_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_land_off = -1;   // DM_NVN_GPU_LAND=0 (read once); a test may set it around a negative control
 typedef struct { alias_key k; void *o; uint64_t wf; size_t sz; int scaled, bad; } land_e;   // scaled: storage at another size, read through rs_read_down; bad: that read failed (not landed)
 static int land_cmp(const void *a, const void *b) { uint64_t x = ((const land_e *)a)->wf, y = ((const land_e *)b)->wf; return x < y ? 1 : x > y ? -1 : 0; }   // latest write first
@@ -6761,7 +6764,10 @@ static void land_finish(land_job *j, int ok) {
     uint64_t *r1 = NULL, left = 0; gpw_stale(j->mem, j->size, &r1, &left); free(r1); __atomic_fetch_add(&g_land_left_b, left, __ATOMIC_RELAXED);   // stale bytes no known GPU texture covered (or a write still being recorded)
     // the first 256 calls and every call over 2 ms get their line (frame number and the stall it adds to that frame, to set against frames.tsv): wait for the writers' last write / read back / lay out and write the guest bytes
     //   异步那一路（主动回写）不占提交线程：行里写「off the submit thread」，合计时间另记（g_land_async_ns）
-    uint64_t c = g_land_calls; if (c <= 256 || !(c & (c - 1)) || t3 - t0 > 2000000) MLOG("GPU content landed in guest memory %s: ser=%llu %ux%u format %#x, %u GPU texture(s) over its window, %llu bytes landed, %llu stale bytes left, %llu skipped as rewritten since the read back, frame %llu, "
+    uint64_t c = g_land_calls; land_log_sum ls; pthread_mutex_lock(&g_land_log_mu); int lr = land_log_note(&g_land_log, c, t3, t3 - t0, &ls); pthread_mutex_unlock(&g_land_log_mu);
+    if (lr & LAND_LOG_SUM) MLOG("GPU content landed in guest memory, slow ones (over %.0f ms) in the last %.0f s: %llu, %.1f ms in all, longest %.2f ms (only record-breaking ones get their own line)",
+        LAND_LOG_SLOW_NS / 1e6, LAND_LOG_WIN_NS / 1e9, (unsigned long long)ls.n, ls.ns / 1e6, ls.max / 1e6);
+    if (lr & LAND_LOG_LINE) MLOG("GPU content landed in guest memory %s: ser=%llu %ux%u format %#x, %u GPU texture(s) over its window, %llu bytes landed, %llu stale bytes left, %llu skipped as rewritten since the read back, frame %llu, "
         "%.2f ms %s (wait %.2f, read back %.2f, write %.2f = guest read %.2f + swizzle %.2f + readable check %.2f + write prepare %.2f + copy %.2f + stale clear %.2f over %llu runs) (%llu calls, %llu MB, %.1f ms on the submit thread, %llu off it %.1f ms so far; %llu textures drawn back from internal resolution, %llu could not be)",
         j->why, (unsigned long long)j->serial, j->w, j->h, j->fmt, n, (unsigned long long)landed, (unsigned long long)left, (unsigned long long)skipped, (unsigned long long)atomic_load(&g_cur_frame),
         (t3 - t0) / 1e6, j->async ? "off the submit thread" : "on the submit thread", (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6, w_rd / 1e6, w_swz / 1e6, w_chk / 1e6, w_prep / 1e6, w_cpy / 1e6, w_clr / 1e6, (unsigned long long)w_runs,
