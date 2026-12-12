@@ -93,6 +93,9 @@ static partial class Metal {
     static readonly SemaphoreSlim Gate = new(1);
     static readonly ConcurrentDictionary<string, long> St = new();
     static readonly ConcurrentBag<(double S, string Target, int Bytes)> Times = new();
+    // 缓存仓条目取库（Build.cs Metal.LibOf：lib 字节或指向产物的 ref）：本测的条目都带 lib；库名 → 仓键（发布后换引用用）只记不读
+    static byte[] LibOf(Dictionary<string, byte[]> e) => e != null && e.TryGetValue("lib", out var l) ? l : null;
+    internal static readonly ConcurrentDictionary<string, string> IosKeys = new();
     static volatile bool DFailed; static string DFailWhy;
     static long CcTicks, StTicks;   // 编译 / 入仓计时（Build.cs Metal.CcTicks / StTicks，分段读数用）：本测不读
     static bool FixedLanes;   // 手机编译路数控制器（MetalBackend.cs）：本测是 Mac 出库路径，恒关
