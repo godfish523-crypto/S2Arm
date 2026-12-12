@@ -11852,6 +11852,14 @@ static int present_upscale_only(void) {
     return g_fail ? 1 : 0;
 }
 
+// 期望规则（#3078）：先向下找不低于 2x 的支持档；向下只剩 1x 时向上取最近的支持档（≤16x）；都没有才 1x。
+//   按宿主支持集合独立算，不调被测实现。
+static uint32_t c1072_expect(uint32_t want, VkSampleCountFlags have) {
+    for (uint32_t n = want; n > 1; n >>= 1) if (have & n) return n;
+    for (uint32_t n = want << 1; n <= 16; n <<= 1) if (have & n) return n;
+    return (have & 1) ? 1 : 0;
+}
+
 // 设备真实支持集合提供独立期望；只检查缺失的档，不能把支持原数当降级证据。
 static void c1072_msaa_red(const char *dir) {
     VkImageFormatProperties ip = {0};
@@ -11863,10 +11871,9 @@ static void c1072_msaa_red(const char *dir) {
     unsigned ran = 0;
     const uint32_t wants[] = {2, 8};
     for (unsigned i = 0; i < 2; i++) {
-        uint32_t want = wants[i], expected = want;
+        uint32_t want = wants[i], expected = c1072_expect(want, ip.sampleCounts);
         if (ip.sampleCounts & want) continue;
-        while (expected > 1 && !(ip.sampleCounts & expected)) expected >>= 1;
-        if (!(ip.sampleCounts & expected)) continue;
+        if (!expected) continue;
         nvn_gpu_tex_desc td = {0}; td.d.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE;
         td.d.format = NVN_FORMAT_RGBA8; td.d.width = td.d.height = 4;
         td.d.depth = td.d.levels = 1; td.d.samples = (int)want; td.usage = NVN_GPU_TEX_RENDER;
@@ -11940,16 +11947,24 @@ static void c1072_msaa_red(const char *dir) {
     } else printf("C1072 diagnostic R8 case unavailable, mask=%#x rc=%d\n", (unsigned)r8.sampleCounts, (int)r8rc);
 }
 
-// 真实 SPIR-V 声明 sampler2DMS；降为单采样后必须在绑定前拒绝，不能向驱动发错类型的图。
+// 真实 SPIR-V 声明 sampler2DMS。#3078：宿主缺 2x 时 2x 贴图应升到最近的支持档（Mali-G610 报 1/4x → 4x），
+//   绑给多重采样着色器照常提交；只有真落到 1x 时才在绑定前具名拒绝，不能向驱动发错类型的图。
 static void c1072_sample_guard(const char *dir) {
     nvn_gpu_tex_desc td = {0}; td.d.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE;
     td.d.format = NVN_FORMAT_RGBA8; td.d.width = td.d.height = 4; td.d.depth = td.d.levels = 1; td.d.samples = 2;
     td.usage = NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED;
+    VkImageFormatProperties ip = {0};
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkResult qr = vkGetPhysicalDeviceImageFormatProperties(g_dev.physical, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &ip);
+    CHECK(qr == VK_SUCCESS, "C1072 sampled format query rc=%d", (int)qr);
+    const uint32_t expected = qr == VK_SUCCESS ? c1072_expect(2, ip.sampleCounts) : 0;
     nvn_gpu_err e = {0}; nvn_gpu_tex tex = NULL;
     CHECK(OK(nvn_gpu_tex_create(&td, &tex, &e)) && tex, "C1072 sampled target: %s", e.why);
     if (!tex) return;
     nvn_gpu_tex_info info = {0}; nvn_gpu_tex_info_get(tex, &info);
-    CHECK(info.samples == 1, "C1072 sampled target must be downgraded to 1x");
+    CHECK(info.samples == expected, "C1072 2x sampled actual=%u expect=%u support=%#x", info.samples, expected, (unsigned)ip.sampleCounts);
     nvn_gpu_layout_ent ent = {0}; ent.cls = NVN_GPU_RES_TEX_SAMP; ent.count = 1;
     ent.access = NVN_GPU_ACC_R; ent.stages = 1u << NVN_GPU_SH_FS;
     nvn_gpu_layout fl = {0}; fl.ent = &ent; fl.nent = 1;
@@ -11972,10 +11987,16 @@ static void c1072_sample_guard(const char *dir) {
             nvn_gpu_binding b = {0}; b.cls = NVN_GPU_RES_TEX_SAMP; b.u.ts.view = tv; b.u.ts.samp = samp;
             nvn_gpu_bind(c, NVN_GPU_SH_FS, &b, 1);
             nvn_gpu_rc cr = nvn_gpu_cmd_commit(c, 1, on_done, NULL, &e);
-            CHECK(cr.code == NVN_GPU_E_UNSUPPORTED && strstr(e.why, "msaa_sampled_single"),
-                  "C1072 single sample must reject MS shader before draw: rc=%d %s", cr.code, e.why);
-            if (cr.code == NVN_GPU_E_UNSUPPORTED && strstr(e.why, "msaa_sampled_single"))
-                printf("C1072 guard sampled: rejected before draw\n");
+            if (info.samples == 1) {
+                CHECK(cr.code == NVN_GPU_E_UNSUPPORTED && strstr(e.why, "msaa_sampled_single"),
+                      "C1072 single sample must reject MS shader before draw: rc=%d %s", cr.code, e.why);
+                if (cr.code == NVN_GPU_E_UNSUPPORTED && strstr(e.why, "msaa_sampled_single"))
+                    printf("C1072 guard sampled: rejected before draw\n");
+            } else {
+                CHECK(OK(cr), "C1072 %ux MS texture binds to MS shader and commits: rc=%d %s", info.samples, cr.code, e.why);
+                if (OK(cr)) { CHECK(OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e)), "C1072 sampled fence: %s", e.why);
+                    printf("C1072 sampled 2x -> %ux: bound to MS shader, committed\n", info.samples); }
+            }
             nvn_gpu_samp_release(samp); nvn_gpu_view_release(tv); nvn_gpu_view_release(ov); nvn_gpu_tex_release(out);
         }
         nvn_gpu_shader_release(vs); nvn_gpu_shader_release(fs);
@@ -11986,8 +12007,9 @@ static void c1072_sample_guard(const char *dir) {
 static void c1072_attachment_guard(void) {
     nvn_gpu_tex_desc td = {0}; td.d.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE;
     td.d.format = NVN_FORMAT_RGBA8; td.d.width = td.d.height = 4; td.d.depth = td.d.levels = 1; td.d.samples = 2; td.usage = NVN_GPU_TEX_RENDER;
-    nvn_gpu_tex a = NULL, b = NULL; nvn_gpu_err e = {0};
-    CHECK(OK(nvn_gpu_tex_create(&td, &a, &e)) && a, "C1072 1x attachment: %s", e.why);
+    // 1x 一侧用普通二维渲染目标：2x 现在会升档（#3078），不再能靠宿主缺 2x 造出不一致的一对
+    nvn_gpu_tex a = make_tex(4, 4, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER), b = NULL; nvn_gpu_err e = {0};
+    CHECK(a != NULL, "C1072 1x attachment");
     td.d.samples = 4; CHECK(OK(nvn_gpu_tex_create(&td, &b, &e)) && b, "C1072 4x attachment: %s", e.why);
     if (a && b) {
         nvn_gpu_view av = make_view(a), bv = make_view(b); nvn_gpu_cmd c = begin_cmd();
