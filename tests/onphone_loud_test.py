@@ -137,11 +137,9 @@ def eta(prior, done, cur, frac, el):
 class Progress(unittest.TestCase):
     def test_s7_frac(self):
         f = lambda p, d, t: round(lib().s2a_opp_s7_frac(p.encode(), d, t, None), 6)
-        self.assertEqual(f('直连库·翻译与收尾', 10, 20), 0.0845)      # 0.009 + 0.151 × 0.5（12-11 实机冷局占比，出库各步缩到 0.88、后 12% 给出包内编基础管线）
-        self.assertEqual(f('直连库·编批库（MB）', 3614, 3614), 0.827)
-        self.assertEqual(f('直连库·拉取库', 4629, 4629), 0.88)
-        self.assertEqual(f('直连库·基础管线', 500, 1000), 0.94)      # 0.88 + 0.12 × 0.5
-        self.assertEqual(f('直连库·基础管线', 1535, 1535), 1.0)
+        self.assertEqual(f('直连库·翻译与收尾', 10, 20), 0.095)       # 0.01 + 0.17 × 0.5（12-11 按实机冷局实测占比重定）
+        self.assertEqual(f('直连库·编批库（MB）', 3614, 3614), 0.93)
+        self.assertEqual(f('直连库·拉取库', 4629, 4629), 0.99)
         self.assertEqual(f('直连库·采样模拟变体', 0, 20732), -1)     # 段 7 提速后采样模拟并进 main0，不再单独成段
         self.assertEqual(f('编译着色器库', 3, 5), -1)                 # 步序计数不进段 7 段内比例
         self.assertEqual(f('#dsh_activity', 0, 0), -1)
@@ -162,16 +160,12 @@ class Progress(unittest.TestCase):
 
     def test_s7_rem_by_phase(self):   # ⑧ 段 7 还要多少秒：按分步速度、后续分步先验（编批库每键 0.085、翻译每键 0.022、拉取库 = 编批库 × 0.07）
         r = lambda p, f, rate, keys, el: round(lib().s2a_opp_s7_rem(p.encode(), f, rate, keys, el), 2)
-        # 12-11 起后面还有出包内编基础管线：各分步的剩余都加先验 180 秒（S7_BASE_S）
-        self.assertEqual(r('直连库·翻译与收尾', 0.5, 0, 20000, 100), 2219.0)       # 0.5 × 20000 × 0.022 + 1700 × 1.07 + 180
-        self.assertEqual(r('直连库·翻译与收尾', 0.5, 0.001, 20000, 100), 2499.0)   # 0.5 / 0.001 + 1819 + 180
-        self.assertEqual(r('直连库·两张表', 0.3, 0.01, 20000, 10), 1999.0)
-        self.assertEqual(r('直连库·编批库（MB）', 0.25, 0, 20000, 425), 1574.0)   # 0.75 × 1700 + (425 + 1275) × 0.07 + 180
-        self.assertEqual(r('直连库·编批库（MB）', 0.5, 0.0005, 20000, 1000), 1320.0)   # 1000 + 2000 × 0.07 + 180
-        self.assertEqual(r('直连库·拉取库', 0.5, 0, 20000, 30), 239.5)            # 0.5 × 1700 × 0.07 + 180
-        self.assertEqual(r('直连库·基础管线', 0.5, 0, 20000, 30), 90.0)           # 没速度：0.5 × 180
-        self.assertEqual(r('直连库·基础管线', 0.5, 0.002, 20000, 100), 200.0)     # 按速度 0.5 / 0.002 = 250，预算剩 300 − 100 = 200 封顶
-        self.assertEqual(r('直连库·基础管线', 0.2, 0.01, 20000, 320), 0.0)        # 预算用完：0
+        self.assertEqual(r('直连库·翻译与收尾', 0.5, 0, 20000, 100), 2039.0)       # 0.5 × 20000 × 0.022 + 1700 × 1.07
+        self.assertEqual(r('直连库·翻译与收尾', 0.5, 0.001, 20000, 100), 2319.0)   # 0.5 / 0.001 + 1819
+        self.assertEqual(r('直连库·两张表', 0.3, 0.01, 20000, 10), 1819.0)
+        self.assertEqual(r('直连库·编批库（MB）', 0.25, 0, 20000, 425), 1394.0)   # 0.75 × 1700 + (425 + 1275) × 0.07
+        self.assertEqual(r('直连库·编批库（MB）', 0.5, 0.0005, 20000, 1000), 1140.0)   # 1000 + 2000 × 0.07
+        self.assertEqual(r('直连库·拉取库', 0.5, 0, 20000, 30), 59.5)             # 0.5 × 1700 × 0.07
         self.assertEqual(r('直连库·采样模拟变体', 0.5, 0, 20000, 30), -1)        # 认不出：调用方退回整段算法
         self.assertEqual(r('直连库·编批库（MB）', 0.5, 0, 0, 30), -1)            # 还不知道着色器数
 

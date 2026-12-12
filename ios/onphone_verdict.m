@@ -64,12 +64,11 @@ int s2a_opp_degrade_note(const char *fmt, const char *reason, char *out, size_t 
 //   12-10 起采样模拟并进 main0（S2A.Dsh FsSe），原先 478 秒的「采样模拟变体」两段没有了，按 395 : 327 重分）。
 //   原先段内比例取进度文件最后一行，五个计数器各自从 0 数到满，段内进度条反复跑满又回 0；按占比拼成一条随时间走的。段 7 最后 1% 留给基础管线清单
 static const struct { const char *name; double lo, hi; } S7[] = {
-    // 12-11 按实机冷局实测重定（段 7 提速后，采样模拟并进 main0、不再单独成段）：翻译 17%、编批库 76%、拉取库 5%（xcold 2299 s：394 / 1742 / 123）；
-    //   同日起随包基础管线在出包内编（s2a_onphone_pipelines_inpack，至多 S7_BASE_BUDGET_S 秒）：出库各步按 0.88 / 0.99 缩放，最后 12% 给「直连库·基础管线」
-    {"直连库·直连抽取", 0.000, 0.009}, {"直连库·翻译与收尾", 0.009, 0.160},
-    {"直连库·编批库准备·摘要", 0.160, 0.164}, {"直连库·两张表", 0.160, 0.164}, {"直连库·编批库准备·查缓存", 0.164, 0.169},
-    {"直连库·编批库（MB）", 0.169, 0.827}, {"直连库·顶点补齐变体改写", 0.827, 0.831}, {"直连库·顶点补齐变体", 0.831, 0.836},
-    {"直连库·拉取库", 0.836, 0.880}, {"直连库·基础管线", 0.880, 1.000},
+    // 12-11 按实机冷局实测重定（段 7 提速后，采样模拟并进 main0、不再单独成段）：翻译 17%、编批库 76%、拉取库 5%（xcold 2299 s：394 / 1742 / 123）
+    {"直连库·直连抽取", 0.00, 0.01}, {"直连库·翻译与收尾", 0.01, 0.18},
+    {"直连库·编批库准备·摘要", 0.18, 0.185}, {"直连库·两张表", 0.18, 0.185}, {"直连库·编批库准备·查缓存", 0.185, 0.19},
+    {"直连库·编批库（MB）", 0.19, 0.93}, {"直连库·顶点补齐变体改写", 0.93, 0.935}, {"直连库·顶点补齐变体", 0.935, 0.94},
+    {"直连库·拉取库", 0.94, 0.99},
 };
 double s2a_opp_s7_frac(const char *phase, long done, long total, long *keys) {
     if (!phase || total <= 0) return -1;
@@ -133,8 +132,6 @@ int s2a_opp_keep_awake(int state) { return state == S2A_OPP_RUNNING || state == 
 //   rate = 本分步近 300 秒每秒完成的比例（≤ 0 = 还没测出）；没速度时按先验：翻译每键 S7_XL_KEY_S、编批库每键 S7_COMP_KEY_S；
 //   拉取库约为编批库耗时的 S7_PULL_OF_COMP。认不出的分步（旧库的采样模拟变体等）→ −1，调用方退回整段算法
 static const double S7_XL_KEY_S = 0.022, S7_COMP_KEY_S = 0.085, S7_PULL_OF_COMP = 0.07;   // 实机冷局实测：461 / 20733、1742 / 20604、123 / 1742
-// 出包内编基础管线（12-11 起）：先验 S7_BASE_S 秒，至多编 S7_BASE_BUDGET_S 秒（pack/onphone/shader_build.py INPACK_BASE_S 同值；余下装完后台编）
-static const double S7_BASE_S = 180, S7_BASE_BUDGET_S = 300;
 double s2a_opp_total_eta(int n, const double *prior, const int *done, int stage, int running, double frac, double stage_el, int s7, double s7_rem, int *rated) {
     if (rated) *rated = 0;
     if (stage < 0 || stage >= n) return s2a_opp_eta(n, prior, done, 0, 0, 0, NULL);
@@ -151,18 +148,14 @@ double s2a_opp_s7_rem(const char *phase, double frac, double rate, long keys, do
     if (frac < 0) frac = 0; if (frac > 1) frac = 1;
     double comp = keys * S7_COMP_KEY_S;
     if (!strcmp(phase, "直连库·直连抽取") || !strcmp(phase, "直连库·翻译与收尾"))
-        return (rate > 0 ? (1 - frac) / rate : (1 - frac) * keys * S7_XL_KEY_S) + comp * (1 + S7_PULL_OF_COMP) + S7_BASE_S;
+        return (rate > 0 ? (1 - frac) / rate : (1 - frac) * keys * S7_XL_KEY_S) + comp * (1 + S7_PULL_OF_COMP);
     if (!strcmp(phase, "直连库·编批库准备·摘要") || !strcmp(phase, "直连库·两张表") || !strcmp(phase, "直连库·编批库准备·查缓存"))
-        return comp * (1 + S7_PULL_OF_COMP) + S7_BASE_S;
+        return comp * (1 + S7_PULL_OF_COMP);
     if (!strcmp(phase, "直连库·编批库（MB）")) {
         double rem = rate > 0 ? (1 - frac) / rate : (1 - frac) * comp;
-        return rem + (phase_elapsed + rem) * S7_PULL_OF_COMP + S7_BASE_S;
+        return rem + (phase_elapsed + rem) * S7_PULL_OF_COMP;
     }
-    if (!strcmp(phase, "直连库·顶点补齐变体改写") || !strcmp(phase, "直连库·顶点补齐变体")) return comp * S7_PULL_OF_COMP + S7_BASE_S;
-    if (!strcmp(phase, "直连库·拉取库")) return (rate > 0 ? (1 - frac) / rate : (1 - frac) * comp * S7_PULL_OF_COMP) + S7_BASE_S;
-    if (!strcmp(phase, "直连库·基础管线")) {   // 出包内编：按速度，没速度按先验；都不超过预算剩下的
-        double rem = rate > 0 ? (1 - frac) / rate : (1 - frac) * S7_BASE_S, cap = S7_BASE_BUDGET_S - phase_elapsed;
-        return rem < cap ? rem : cap > 0 ? cap : 0;
-    }
+    if (!strcmp(phase, "直连库·顶点补齐变体改写") || !strcmp(phase, "直连库·顶点补齐变体")) return comp * S7_PULL_OF_COMP;
+    if (!strcmp(phase, "直连库·拉取库")) return rate > 0 ? (1 - frac) / rate : (1 - frac) * comp * S7_PULL_OF_COMP;
     return -1;
 }
