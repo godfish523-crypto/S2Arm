@@ -291,6 +291,19 @@ rc, o, _, r1, _, _ = build('r1', 'cas_r', '--publish', 'ios')
 nref, nlib = mtl_kinds('cas_r'); first = paks(r1)
 check(rc == 0 and nref > 0 and nlib == 0 and re.search(r'^library refs: [1-9]\d* store entries', o, re.M) and first,
       f'⑯ 发布 iOS 后仓里 iOS 库条目全换成引用：ref {nref} 条、仍带 lib 字节 {nlib} 条（期望 0），分片 {sorted(first)}')
+# 引用写在「ref/」+原键、原键那条删掉（旧版按原键读：读到引用条目没有 lib 会整单失败，12-11 同机 0.7.4 实测）。期望按设计手写：
+#   每条引用条目的键都以 ref/mtl/ios/ 开头；按旧版的寻址（仓根/摘要前两位/sha256(原键).e）去找原键，文件一条都不在
+import hashlib as _hl
+def e_key(path):   # DSE1 串：项数、逐项 名长 名 字节长 字节，之后到末尾 32 字节校验前是键（Store.cs Put）
+    d = _zl.decompress(open(path, 'rb').read()[4:]); i = 8
+    for _ in range(_st.unpack_from('<i', d, 4)[0]):
+        i += 4 + _st.unpack_from('<i', d, i)[0]; i += 4 + _st.unpack_from('<i', d, i)[0]
+    return d[i:-32].decode()
+refk = [e_key(p) for p in glob.glob(os.path.join(t, 'cas_r', 'dshb', '*', '*.e')) if 'ref' in e_parts(p)]
+def old_path(k): h = _hl.sha256(k.encode()).hexdigest(); return os.path.join(t, 'cas_r', 'dshb', h[:2], h + '.e')
+left = [k for k in refk if os.path.exists(old_path(k.removeprefix('ref/')))]
+check(refk and all(k.startswith('ref/mtl/ios/') for k in refk) and not left,
+      f'⑯ 引用条目 {len(refk)} 条全在 ref/mtl/ios/ 键下（不在的 {[k for k in refk if not k.startswith("ref/mtl/ios/")][:3]}）；旧版按原键能找到的 {len(left)} 条（期望 0）')
 rc, o, _, r2, _, _ = build('r2', 'cas_r', '--publish', 'ios')
 m2 = metal(o, 'ios')
 check(rc == 0 and m2 and m2[0] > 0 and m2[1] == 0 and paks(r2) == first, f'⑯ 同链号再出按键全命中上次产物：iOS (复用, 新编) = {m2}（期望新编 0），分片与首出逐字节相同 {paks(r2) == first}')
