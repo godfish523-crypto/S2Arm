@@ -927,6 +927,20 @@ class JobsTests(unittest.TestCase):
                 self.c.run(args, log=d / "said.log")
             self.assertNotIn("工具没有任何输出就退出", (d / "said.log").read_text())
 
+    def test_run_says_once_when_windows_runtime_missing(self):
+        # #3081：Windows 上请求没带 resources、私有目录也没有 Runtime\\s2arm_env.cmd → 作业照常跑，日志点明一次（同一作业跑两个工具也只一次）；
+        #   带了 resources 不说。期望（手写）
+        from unittest.mock import patch
+        d = self.root / "noruntime"; d.mkdir()
+        with patch.object(type(self.c), "_on_windows", lambda self: True):
+            self.c.r.pop("resources", None)
+            self.c.run(["true"], log=d / "a.log"); self.c.run(["true"], log=d / "b.log")
+            self.c._said_no_runtime = False
+            self.c.r["resources"] = str(d)
+            self.c.run(["true"], log=d / "c.log")
+        said = [(d / n).read_text().count("作业请求没有 resources") for n in ("a.log", "b.log", "c.log")]
+        self.assertEqual(said, [1, 0, 0])
+
     def test_run_reaps_leftover_session_processes(self):
         # 10-26 0100C2500FC20000 Spare-host：工具退出后，留在它会话里的孙进程（dl_gen 超时只杀 metal-tt，air-tt 过继给 launchd 继续编）要收掉；
         #   有意活得比任务久、自立会话的（宽屏自动出表，perl setsid）不收

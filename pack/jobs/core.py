@@ -1422,6 +1422,9 @@ class Context:
     def stop(self):
         self.cancelled = True
 
+    def _on_windows(self):
+        return os.name == "nt"
+
     def _tool_usage(self, process):
         """(CPU 100 纳秒, I/O 字节)：Windows 私有作业对象的记账（winproc.progress），别的平台 / 量不到 = None"""
         if os.name != "nt":
@@ -1448,6 +1451,14 @@ class Context:
         if getattr(self, "_batch_activity", None):
             self._batch_activity.clear()
         with self.last_log.open("a", encoding="utf-8") as out:
+            # #3081：s2armctl 等直调作业时请求没带 resources（安装目录），私有目录下也没有随包运行时 → 作业只能用系统环境，
+            #   后面的工具再报「找不到 python / nx_unpack」就看不出缘由。照常继续（不拦），每个作业在日志里点明一次
+            if self._on_windows() and not self.r.get("resources") and not getattr(self, "_said_no_runtime", False) \
+                    and not (Path(self.private) / "Runtime" / "s2arm_env.cmd").is_file():
+                self._said_no_runtime = True
+                out.write("[s2a] 【黄】作业请求没有 resources（S2Arm 安装目录），私有目录下也没有随包运行时 Runtime\\s2arm_env.cmd："
+                          "本作业用系统环境，随包的 python / 工具都不在；直调作业时请带 resources=<安装目录>\n")  # 非玩家句
+                out.flush()
             if run_env.get("S2A_DEVELOPER_DIR"):
                 # [s2a] 开头：作业层自己记的，不是工具输出——工具一行没打就退（被信号结束）时，tool_reason 原先把这行当失败原因（#2295）
                 out.write("[s2a] S2Arm frontend toolchain: DEVELOPER_DIR=" + run_env["DEVELOPER_DIR"] + "\n")
