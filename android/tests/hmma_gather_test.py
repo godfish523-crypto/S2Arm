@@ -174,10 +174,12 @@ with tempfile.TemporaryDirectory() as work:
         check_lowered(f'{label}-changed', changed, rewrite(tmp, f'{label}-changed', changed), 12, 4)
         for name in ('shared', 'wide', 'changed'):
             subprocess.run([tool('spirv-val'), '--target-env', 'vulkan1.1', tmp / f'{label}-{name}.out.spv'], check=True)
+        print('【负对照开始】', flush=True)   # 变异样本（错一位移位 / 非 256 暂存）：改写器必须原样放过
         for name, mutated in (('shift', mutate_shift(shared)), ('scratch', mutate_scratch(shared))):
             subprocess.run([tool('spirv-val'), '--target-env', 'vulkan1.1', '-'], input=mutated, check=True)
             assert rewrite(tmp, f'{label}-{name}', mutated) == mutated, \
                 f'{label} {name}: a helper that is not the translator\'s was rewritten'
+        print('【负对照结束】', flush=True)
         print(f'{label}: lowered (shared 8 / wide 8 / changed 12 vector loads), shift / scratch mutants unchanged', flush=True)
     print('PASS: translator helper lowered (shared A/B 8 vector loads, 128-thread group 8, changed B 12; '
           '128 FMAs keep NoContraction); one-shift-different helper and non-256 scratch unchanged.')
