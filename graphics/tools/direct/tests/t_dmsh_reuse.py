@@ -233,11 +233,12 @@ for tb in ('c1_full.tsv', 'cb_extent.tsv'):
     p = os.path.join(P, tb); head = open(p).readline().rstrip('\n') if os.path.exists(p) else None
     check(head is not None and head.startswith(f'# chain b-{chain} inputs '), f'⑪ {tb} 在、首行 {head!r}（期望以「# chain b-{chain} inputs 」开头）')
 
-# ⑬ 编 Metal 的几段（编批库 / _vp / 拉取库）按此刻空闲内存重算编译路数（Build.cs LiveLanes；12-10 前用 _se 段核，_se 并进 main0 后改核编批库，每例用自己的缓存仓、批都冷编）：-j 2，空闲 6000 MB / 本单 8 核 → 1 + (3000 − 1065) ÷ 420 = 5 路；
+# ⑬ 编 Metal 的几段（编批库 / _vp / 拉取库）按此刻空闲内存重算编译路数（Build.cs LiveLanes；12-10 前用 _se 段核，_se 并进 main0 后改核编批库，每例用自己的缓存仓、批要现编）。
+#    metal 峰值 / p90 按平台不同（Build.MetalPeakMb），这里用环境钉成 1065 / 420，只验公式与收窄 / 封顶：-j 2，空闲 6000 MB / 本单 8 核 → 1 + (3000 − 1065) ÷ 420 = 5 路；
 #    空闲 1000 MB 算出来 1 + max(0, 500 − 1065) ÷ 420 = 1 路 → 收窄到 1 路（D-CMAE：可以比 -j 窄）；本单 3 核 → 封顶 3 路
 for avail, jobs, want in (('6000', '8', 5), ('1000', '8', 1), ('6000', '3', 3)):
     lp = os.path.join(t, f'lanes{avail}_{jobs}.progress.tsv')
-    rc, o, _, _, _, _ = build(f'lanes{avail}_{jobs}', f'cas_lanes{avail}_{jobs}', progress=lp, env_add={'S2A_MEM_AVAIL_MB': avail, 'S2A_JOBS': jobs})
+    rc, o, _, _, _, _ = build(f'lanes{avail}_{jobs}', f'cas_lanes{avail}_{jobs}', progress=lp, env_add={'S2A_MEM_AVAIL_MB': avail, 'S2A_JOBS': jobs, 'S2A_DIRECT_METAL_PEAK_MB': '1065', 'S2A_DIRECT_METAL_P90_MB': '420'})
     acts = [json.loads(l.split('\t', 1)[1]) for l in open(lp, encoding='utf-8') if l.startswith('#dsh_activity\t')] if os.path.exists(lp) else []
     ub = [(x['target'], x['pool']) for x in acts if x['stage'] == '直连库·编批库（MB）' and x['state'] == 'active']
     check(ub == [(want, want * 2)], f'⑬ 空闲 {avail} MB、本单 {jobs} 核：编批库的活动记录报放宽后的路数 目标 / 任务池 {ub}（期望 [({want}, {want * 2})]）')
