@@ -432,7 +432,10 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         }
         var srcB = have["_b.metal"]; var plain = have.GetValueOrDefault("_b.plain.metal");
         Defer[key] = plain;   // 库随它那一批编（UnityFlush）；编不过时退回逐键、再不行去掉额外入口
-        MAC.Put(key + "_b.metal", U8.GetBytes(srcB));
+        // 源码不在 Side 再存一份（12-11 Windows 出 iOS 包峰值）：这份就是缓存仓 xl/<摘要> 里的 _b.metal（命中读回的 / 刚翻好写进去的同一份字节），
+        //   Side 只记「去仓里取」，取值时现读。原先 Side 源码文件另存一份压缩全量（9.9 万键的款 5.4 GB），与缓存仓 xl 重复
+        string xk = "xl/" + Digest[key];
+        MAC.PutStored(key + "_b.metal", () => Store.Get(xk)?.GetValueOrDefault("_b.metal") ?? throw new IOException($"缓存仓里 {xk} 的 _b.metal 读不到（仓被删 / 坏了）"));
         return (key, "ok", "", Variants(key, refl, srcB));
     }
     static bool PyIn(string x, object c) => c switch { string s => s.Contains(x, StringComparison.Ordinal), PyDict d => d.ContainsKey(x), System.Collections.IList l => l.Cast<object>().Any(e => e is string es && es == x), _ => false };   // Python 的 x in c
@@ -1202,11 +1205,24 @@ sealed class Side
     public Side(string dir, long chunk = 0) { bf = new BlobFile(Path.Combine(dir, $"side_{Guid.NewGuid():N}.dat"), compress: false, chunk: chunk > 0 ? chunk : ChunkBytes); tx = new BlobFile(Path.Combine(dir, $"side_{Guid.NewGuid():N}.src.dat"), compress: true); }
     static bool IsText(string n) => n.EndsWith(".metal", StringComparison.Ordinal);
     BlobFile Of(string n) { if (!IsText(n)) return bf; if (txGone) throw new InvalidOperationException($"源码已放（DropText 之后）还在取 {n}"); return tx; }
-    public byte[] Get(string n) => f.TryGetValue(n, out var e) ? Of(n).Read(e) : null;
+    readonly List<Func<byte[]>> stored = new();   // PutStored 的取值函数；f 里的位置记成 (−1 − 下标, −1)
+    public byte[] Get(string n)
+    {
+        if (!f.TryGetValue(n, out var e)) return null;
+        if (e.Item2 == -1) { if (txGone) throw new InvalidOperationException($"源码已放（DropText 之后）还在取 {n}"); Func<byte[]> g; lock (stored) g = stored[(int)(-1 - e.Item1)]; return g(); }
+        return Of(n).Read(e);
+    }
+    /// <summary>源码不在本侧另存：取值时调 load 现取（缓存仓里本来就有的那份）。同名再 Put 实字节就换成实字节</summary>
+    public void PutStored(string n, Func<byte[]> load)
+    {
+        if (!IsText(n)) throw new ArgumentException($"只有源码能按仓里那份记：{n}");
+        int i; lock (stored) { stored.Add(load); i = stored.Count - 1; }
+        f[n] = (-1 - (long)i, -1);
+    }
     public string Text(string n) { var b = Get(n); return b == null ? null : Encoding.UTF8.GetString(b); }
     public bool Has(string n) => f.ContainsKey(n);
     /// <summary>n 的字节在数据文件里的位置（只追加写，同位置 = 同一份字节；Put 同一个数组、Alias 都落到同一位置）；源码或不在 → null（LibPack.ISharedBytes）</summary>
-    public string Ident(string n) => !IsText(n) && f.TryGetValue(n, out var e) ? $"{e.Item1}:{e.Item2}" : null;
+    public string Ident(string n) => !IsText(n) && f.TryGetValue(n, out var e) && e.Item2 != -1 ? $"{e.Item1}:{e.Item2}" : null;
     public void Put(string n, byte[] b)
     {
         var (file, sn) = IsText(n) ? (Of(n), seenTx) : (bf, seen);
@@ -1986,5 +2002,17 @@ static partial class LibPack
         var o2 = Path.Combine(d2, "out"); Directory.CreateDirectory(o2);
         var (bad2, _) = PackFiles(six, s2.Get, o2, "0a7dae3c1e7b", null, s2.Ident);
         check(bad2.Count == 0 && s2.LiveChunks == 3, $"对照：不给 consumed（原样按键序）→ 3 块都还在（实得 {s2.LiveChunks}）");
+        // ④ 源码按仓里那份记（12-11 Windows 出 iOS 包峰值）：PutStored 不在 Side 源码文件里写字节（原始字节计数仍 0），取值 = 取值函数给的那份；
+        //   对照：同样的源码按 Put 写，原始字节计数 = 源码长度。之后同名 Put 实字节即换成实字节；源码条目没有存储身份（Ident null）
+        Directory.CreateDirectory(Path.Combine(tmp, "side4")); var side4 = new Side(Path.Combine(tmp, "side4"));
+        var msl = Encoding.UTF8.GetBytes("#include <metal_stdlib>\nkernel void main0() {}\n"); int loads = 0;
+        side4.PutStored("00000000000000b1_b.metal", () => { loads++; return msl; });
+        check(side4.Usage().TextRaw == 0 && side4.Get("00000000000000b1_b.metal")?.AsSpan().SequenceEqual(msl) == true && loads == 1 && side4.Has("00000000000000b1_b.metal"),
+            $"PutStored：Side 源码文件 0 字节（实得 {side4.Usage().TextRaw}），取值 = 仓里那份、调 1 次取值函数（实得 {loads}）");
+        check(side4.Ident("00000000000000b1_b.metal") == null, "PutStored 的源码条目没有存储身份");
+        side4.Put("00000000000000b2_b.metal", msl);
+        check(side4.Usage().TextRaw == msl.Length, $"对照：Put 写同样的源码，原始字节 = {msl.Length}（实得 {side4.Usage().TextRaw}）");
+        side4.Put("00000000000000b1_b.metal", Encoding.UTF8.GetBytes("override"));
+        check(side4.Text("00000000000000b1_b.metal") == "override" && loads == 1, "同名再 Put 实字节就换成实字节，不再调取值函数");
     }
 }
