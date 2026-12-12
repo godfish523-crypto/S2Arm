@@ -88,8 +88,8 @@ PY
 }
 
 run_mut M1-prewarm-32 backend_vulkan.c \
-    'enum { SEGPOOL_STG_BIG_N = 256, SEG_PREWARM_STG_HEADROOM_N = 192, SEGPOOL_Q_N = 16 };' \
-    'enum { SEGPOOL_STG_BIG_N = 256, SEG_PREWARM_STG_HEADROOM_N = 32, SEGPOOL_Q_N = 16 };' \
+    'enum { SEGPOOL_STG_BIG_N = 256, SEG_PREWARM_STG_HEADROOM_N = 192, SEGPOOL_Q_N = 24, REPORT_TS_PREWARM_N = 2 };' \
+    'enum { SEGPOOL_STG_BIG_N = 256, SEG_PREWARM_STG_HEADROOM_N = 32, SEGPOOL_Q_N = 24, REPORT_TS_PREWARM_N = 2 };' \
     'c1 default prewarm want 192/192'
 
 run_mut M2-drop-budget-guard backend_vulkan.c \

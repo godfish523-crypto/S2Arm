@@ -9,6 +9,9 @@
 //   6) 与真实 rp_buf.c resolve_log 联合：预布防仅置 PG_PROT 绝不清 m->stale，后续 draw 零 mprotect 仍完整拷贝字节，
 //      预布防区遭游戏写入仍正常触发 MP_FAULT 记脏并在下次 draw 同步新字节；
 //   7) 三类 mp 分账 nvn_dirty_mp_breakdown_stats（rearm/fault/proact）精确匹配 nvn_dirty_mp_stats。
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1   // 本文件之后包含 rp_buf.c（rp_cpu_peek.h 用 process_vm_readv）：须在第一个系统头之前定义
+#endif
 #include "nvn_dirty.h"
 #include "rp_exec.h"
 #include <errno.h>

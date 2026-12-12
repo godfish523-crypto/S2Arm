@@ -9,6 +9,9 @@
 //   4) 并发未落锁（all_armed=0）精确退回逐页核对并推 ep_bump()、保留未落锁页旧位下次重传；
 //   5) 长帧写保护诊断行 rp_hitch_mp_line() 与 nvn_dirty_mp_stats() 增量精确一致。
 #define S2A_DIRTY_FAST_CLEAR_TEST 1
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1   // 本文件之后包含 rp_buf.c（rp_cpu_peek.h 用 process_vm_readv）：须在第一个系统头之前定义
+#endif
 #include "nvn_dirty.h"
 #include "rp_exec.h"
 #include <errno.h>

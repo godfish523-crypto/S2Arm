@@ -137,7 +137,7 @@ def link_and_run(cc: str, bin_path: Path, objs: list[Path], extra_ldflags: list[
 
 def main() -> int:
     cc = os.environ.get("CC", "cc")
-    wflags = weak_flags()
+    wflags = weak_flags() if sys.platform == "darwin" else []   # -Wl,-U 是 ld64 的放行参数，GNU ld 不认（Linux 上报 -r and -pie）
     with tempfile.TemporaryDirectory(prefix="s2a-bind-dq-mut-") as td:
         tmp = Path(td)
         norm_cflags = base_cflags([])
