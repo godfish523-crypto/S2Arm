@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
+#include <stdatomic.h>
 #include "nvn_backend.h"
 #include "nvn_diag.h"
 #include "nvn_plat_vk.h"
@@ -13,11 +14,13 @@ enum { REUSES = 64, OCC_SLOTS = 37 };
 static nvn_gpu_err err;
 static unsigned failures;
 static int dq_mode;
-static _Thread_local struct {
+// 不能线程局部：DQ=1 时 vkResetCommandPool 由录制线程执行（#2678 起 begin / end / reset 也入队），
+//   __wrap 在录制线程里记账。active 跨线程读用原子；其余各项只由执行复位的那一个线程写，主线程在 nvn_vk_dbg_dq_drain() 之后读。
+static struct {
     VkCommandPool pool;
     VkCommandPoolResetFlags flags[REUSES + 4];
     unsigned count, other_pool;
-    int active;
+    _Atomic int active;
 } resets;
 static _Thread_local struct {
     VkQueryPool timestamp;
