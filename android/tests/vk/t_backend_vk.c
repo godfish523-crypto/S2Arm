@@ -107,7 +107,8 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (g_test_bound_fb && !strcmp(name, "nvk_imageless_fb")) return 0;
     if (!strcmp(name, "nvk_fbdrop") && g_fbdrop_flag != -2) return g_fbdrop_flag >= 0 ? g_fbdrop_flag : 2;   // -2 = 读成生产缺省（C201 核缺省档的行为）
     if (!strcmp(name, "nvk_stg_std") && g_stg_std_flag >= 0) return g_stg_std_flag;
-    if ((!strcmp(name, "nvk_gpu_deswizzle") || !strcmp(name, "nvk_bcdec_prewarm")) && g_plc_test_game_only) return 0;
+    // 只看游戏管线：按开关建的两条辅助管线不建；按设备能力才建的辅助管线（D24 读回等，模拟机型档缺能力时才有）建但不经缓存（nvk_plc_aux）
+    if ((!strcmp(name, "nvk_gpu_deswizzle") || !strcmp(name, "nvk_bcdec_prewarm") || !strcmp(name, "nvk_plc_aux")) && g_plc_test_game_only) return 0;
     if (!strcmp(name, "nvk_bcdec_prewarm") && g_bcdec_prewarm_off) return 0;
     if (!strcmp(name, "nvk_pipe_cache") && g_plc_flag_off) return 0;
 #ifdef S2A_PIPE_CREATION_FEEDBACK_TEST
