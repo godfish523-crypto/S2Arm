@@ -360,6 +360,40 @@ class TwoPieceTests(unittest.TestCase):
         self.build(c, old, on_line=lambda text: None)
         self.assertIsNone(c.runs[-1]["on_line"])
 
+    def failing_context(self, tail):
+        """一键出包非 0 退出：替身照 core.run 的样子把输出写进日志、抛 tool_exit（原因原文 = 红行）"""
+        c = self.context()
+
+        def run(cmd, log, env=None, cwd=None, on_line=None):
+            Path(log).write_text("[13:55:02] 开始：安卓出包\n" + tail + "\n", encoding="utf-8")
+            import core
+            raise core.Failure("打安卓包失败（退出码 1）：" + tail.splitlines()[-1], code="tool_exit")
+        c.run = run
+        return c
+
+    def test_pack_failure_classified_like_ios(self):
+        """D-N69N（Windows 0.7.3）：安卓出包写满盘，红行「[Errno 28] No space left on device」，作业码却是笼统的 tool_exit，
+        玩家看不到「磁盘空间不够」；iPhone 出包同样的失败经 ipa.oneclick_failure 归成 disk_full。安卓同走这一条"""
+        c = self.failing_context("【红】android.log：rc=1；【红】Android 出包失败：[Errno 28] No space left on device")
+        with self.assertRaises(android_export.Failure) as raised:
+            self.build(c)
+        self.assertEqual(raised.exception.code, "disk_full")
+        self.assertIn("Errno 28", raised.exception.internal or "")   # 红行原文留在诊断里（复制错误摘要带走）
+
+    def test_negative_control_unclassified_pack_failure_is_caught(self):
+        print('【负对照开始】', flush=True)
+        self.addCleanup(print, '【负对照结束】', flush=True)
+        src = Path(self.adapter.__file__).read_text(encoding="utf-8")
+        guard = "if error.code != 'tool_exit':"
+        self.assertEqual(src.count(guard), 1)
+        old = types.ModuleType("adapter_without_cause")   # 改前：tool_exit 原样抛
+        old.__file__ = self.adapter.__file__
+        exec(compile(src.replace(guard, "if True:"), self.adapter.__file__, "exec"), old.__dict__)
+        c = self.failing_context("【红】Android 出包失败：[Errno 28] No space left on device")
+        with self.assertRaises(android_export.Failure) as raised:
+            self.build(c, old)
+        self.assertEqual(raised.exception.code, "tool_exit")
+
     def test_patches_prepared_like_ios_and_reach_oneclick(self):
         """同 iPhone 出包：解包后调 patches.prepare（target = android，按 S 级优化勾选），它写进 env 的补丁索引原样交给一键出包；一键出包从共用解包目录往下（--from-extract）。
         期望手写：prepare 调一次、参数 (程序号, 解包目录, android)；oneclick 的 env 带 S2A_CPATCH_DIRS=/idx/widescreen、命令带 --from-extract <解包目录>"""
