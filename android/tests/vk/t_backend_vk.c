@@ -9441,13 +9441,13 @@ static void c202_stg_pool(void) {
 // ---- C210：池镜像同步的暂存写按标准块切开（nvn_gpu_buf_write，stg_chunk 一节）----
 // 背景：一笔写要的暂存超过一个标准块（256 KB）时，旧做法新建一个 bytes + 4 字节的非标准块，回收表不收，段完成就销毁，下一次又是一段新映射的内存（memcpy 逐页缺页）。
 // 真机（Adreno 8 系，一款 3D 游戏的世界场景，R29 调试包）：每帧池镜像同步约 90 MB，其中约 34 MB 走这条暂存路径，主线程每秒约 20.8 万次缺页。
-// 现在：一笔超过一个标准块就按 STG_CHUNK = 262140（= 标准块 262144 - 4：arena_alloc 要 bytes + 4 字节的块，整块用满时恰好是标准块）切开；
+// 现在：一笔超过一个标准块就按 STG_CHUNK = 262144 字节切开；
 // 当前块还剩 4096 字节以上先用满它；回收表放大到 256 个位置。
 // 期望（手算，不取自被测实现；会话开始时表空、计数全 0；每轮开 A、B 两个段各一次提交，等它们的暂存块都放回，共 3 轮）：
-//  段 A：对 24 MB 目标缓冲，先写 6292456 字节（= 24 × 262140 + 1096）到偏移 12，再写 100 字节到偏移 6300000。
-//        分块：前 24 块各 262140 字节（每块只剩 4 字节，不到 4096，下一块另开）+ 1 块 1096 字节；第二笔 100 字节放进最后一块的余量。→ 暂存块 25 个、拷贝命令 26 条；
+//  段 A：对 24 MB 目标缓冲，先写 6292456 字节（= 24 × 262144 + 1000）到偏移 12，再写 100 字节到偏移 6300000。
+//        分块：前 24 块各 262144 字节 + 1 块 1000 字节；第二笔 100 字节放进最后一块的余量。→ 暂存块 25 个、拷贝命令 26 条；
 //  段 B：先写 100000 字节到偏移 7000000，再写 300000 字节到偏移 7200000，最后把第一笔的区间用新内容再写一遍（100000 字节，与第一笔重叠：两次写同一段，之间必须有屏障）。
-//        第一笔占一个新块（余 162144）；第二笔 300000 超过一块：当前块余量 162144 在 [4096, 262140) 之内，先写 162144，余下 137856 放进新的标准块（余 124288）；
+//        第一笔占一个新块（余 162144）；第二笔 300000 超过一块：当前块余量 162144 在 [4096, 262144) 之内，先写 162144，余下 137856 放进新的标准块（余 124288）；
 //        第三笔 100000 放进这块的余量。→ 暂存块 2 个、拷贝命令 1 + 2 + 1 = 4 条。
 //  每轮写 5 笔，2 笔超过一块，使用 27 个块。逐条档发 30 条拷贝命令。默认合并档在 A、B 各合并一组同源区域，发 28 条。
 //  B 第三笔覆盖第一笔，仍插入写后写屏障。两档的暂存池期望相同：
@@ -9455,7 +9455,7 @@ static void c202_stg_pool(void) {
 //        第 2、3 轮 命中 27 / 没命中 0 / 新建 0，放回再留 27、累计 54、81。
 //  内容：每轮写完核对目标缓冲里写入区逐字节等于源（段 B 第一笔的区间要是第三笔的新内容；源每轮换种子，旧内容蒙混不过去），空隙保持开局的哨兵 0xEE（切错偏移 / 越界写会改到它）。
 //  同步校验：整个单跑过程不许有 Validation Error / SYNC-HAZARD（一笔写之间缺屏障、或把屏障漏掉，段 B 的重叠两笔会报写后写冒险）。
-//  表的上限：一笔写 264 × 262140 = 69204960 字节（264 个整块），段完成放回：表里留 256（SEGPOOL_STG_BIG_N）、表满没留 8；
+//  表的上限：一笔写 264 × 262144 = 69206016 字节（264 个整块），段完成放回：表里留 256（SEGPOOL_STG_BIG_N）、表满没留 8；
 //        紧接着再写一次同样的：命中 256 / 没命中 8（表被放大的上限封住，内存有界）。
 struct stg_wr_stats { uint64_t hit, miss, kept, rej, full, n, bytes, copies, big, nblk, nbytes; int seen; };
 static void stg_wr_cb(void *u, const char *name, uint64_t v) {
@@ -9539,7 +9539,7 @@ static void c210_arm(int batch_on) {
         for (int g = 0; g < 5; g++) { uint64_t bad = c210_sentinel(m, gaps[g][0], gaps[g][1]); CHECK(bad == UINT64_MAX, "C210 第 %d 轮：空隙 [%llu, %llu) 的哨兵在 %llu 处被改写", r, (unsigned long long)gaps[g][0], (unsigned long long)gaps[g][1], (unsigned long long)bad); }
     }
     {   // 表的上限
-        enum { CH = 262140, NB = 264 };
+        enum { CH = 262144, NB = 264 };
         const uint64_t total = (uint64_t)NB * CH;
         nvn_gpu_buf big_dst = make_buf(total, NVN_GPU_MEM_SHARED, NULL);
         uint8_t *src = malloc(total);
@@ -9561,7 +9561,7 @@ static void c210_arm(int batch_on) {
                 CHECK(s.hit - p.hit == whit && s.miss - p.miss == wmiss && s.kept - p.kept == 256 && s.full - p.full == 8 && s.rej - p.rej == 0,
                       "C210 表的上限 第 %d 遍：命中 %llu / 没命中 %llu / 留 256 / 表满没留 8 / 非标准 0 → %llu/%llu/%llu/%llu/%llu", pass + 1, (unsigned long long)whit, (unsigned long long)wmiss,
                       (unsigned long long)(s.hit - p.hit), (unsigned long long)(s.miss - p.miss), (unsigned long long)(s.kept - p.kept), (unsigned long long)(s.full - p.full), (unsigned long long)(s.rej - p.rej));
-                CHECK(!memcmp(buf_cpu(big_dst), src, total), "C210 表的上限 第 %d 遍：69204960 字节内容与源不符", pass + 1);
+                CHECK(!memcmp(buf_cpu(big_dst), src, total), "C210 表的上限 第 %d 遍：69206016 字节内容与源不符", pass + 1);
             }
         }
         free(src); nvn_gpu_buf_release(big_dst, NULL, NULL);
@@ -9571,7 +9571,34 @@ out:
     if (dst) nvn_gpu_buf_release(dst, NULL, NULL);
     nvn_gpu_err ce; CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "C210 close：%d %s", ce.rc.code, ce.why);
 }
+// 新块从偏移 0 开始。正好占满标准块的请求不应因对齐跨入大块池。
+static void c210_exact_block(int pool_on) {
+    g_stg_pretouch_off = 1;
+    const int opened = pool_on ? open_backend() : open_backend_without_tex_upload_pool();
+    g_stg_pretouch_off = 0;
+    if (!opened) return;
+    const uint64_t block = 256u << 10;
+    nvn_gpu_err e;
+    nvn_gpu_cmd c = begin_cmd();
+    if (c) {
+        nvn_gpu_slice a = {0}, b = {0}, d = {0};
+        const struct stg_wr_stats before = stg_wr_read();
+        nvn_gpu_rc r = nvn_gpu_arena_alloc(c, block, 256, &a, &e);
+        CHECK(OK(r) && a.off == 0, "C210 exact first slice: %d", r.code);
+        const struct stg_wr_stats first = stg_wr_read();
+        CHECK(first.nbytes - before.nbytes == block, "C210 exact pool=%d expected 262144 bytes, got %llu",
+              pool_on, (unsigned long long)(first.nbytes - before.nbytes));
+        r = nvn_gpu_arena_alloc(c, 1, 4, &b, &e);
+        CHECK(OK(r) && b.buf != a.buf && b.off == 0, "C210 exact next block: %d", r.code);
+        r = nvn_gpu_arena_alloc(c, block - 256, 256, &d, &e);
+        CHECK(OK(r) && d.buf == b.buf && d.off == 256, "C210 exact aligned tail: %d", r.code);
+        nvn_gpu_cmd_abort(c);
+    }
+    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "C210 exact close: %s", e.why);
+}
 static void c210_stg_chunk(void) {
+    c210_exact_block(1);
+    c210_exact_block(0);
     c210_arm(1);
     c210_arm(0);
 }
