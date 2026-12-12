@@ -20,6 +20,7 @@
 #   ⑪ bg_stats 的 step 分步计时：⑩ 那 8 对——建管线、归档各计 8 次，顶点 / 片元源码各一份、库各编 1–3 次（按路），四项微秒 > 0
 #   ⑬ 编译约定：出包编库与后台编基础管线的库都按 Mac 出包 iOS 链的约定编（Metal 3.2、relaxed 数学）：源码里 #if 守卫，版本或数学模式不对就编不过
 #   ⑭ 出包内编（s2a_onphone_pipelines_inpack）：种子按首遇先后（F 行帧号、再 R 行先后）、让路留 .bg/ 再调续编、进度写 S2A_PROGRESS、路数 1–核数
+#   ⑮ 片元库各路共用缓存：A B A 只编 2 次
 #   ⑩ 同一片元的长清单（单阶段程序的款，每个顶点配同一个覆盖片元）：8 对共用一段片元源码、S2A_BG_LANES=3 → bg_stats lanes 3、编成 8（原先按片元切只 1 个单元、只开 1 路）
 # 期望手写（不取自被测实现的输出）：文件名按设备同一公式另算；压缩件解压后前 4 字节应是归档魔数。
 set -u
@@ -285,6 +286,15 @@ g1 = L.s2a_onphone_pipelines_inpack(gd.encode(), YF(), sm, ctypes.c_size_t(len(s
 gm = [os.stat(gout(v, f)).st_mtime_ns if os.path.isfile(gout(v, f)) else 0 for v, f in ((X1, FK), (X2, FK), (Y1, K2A))]
 gst = json.load(open(os.path.join(gd, 'bg_stats.json'))) if os.path.isfile(os.path.join(gd, 'bg_stats.json')) else {}
 print('inpack_group', g1 == 0 and all(gm) and gm[0] < gm[1] < gm[2] and (gst.get('step') or {}).get('fs_lib_n') == 2, g1, gm, (gst.get('step') or {}).get('fs_lib_n'))
+# ⑮ 片元库各路共用缓存（12-11）：1 路、清单片元 A B A（无种子、保清单原序）→ 单槽时第二个 A 要重编（3 次），共用缓存兜住只编 2 次
+cd_ = os.path.join(T, 'fsc', 'direct', 'pipelines.ios26'); os.makedirs(os.path.join(cd_, '.bg', 'src'))
+for b in (VF, FF, F2): open(os.path.join(cd_, '.bg', 'src', sh(b) + '.metal'), 'wb').write(b)
+crows = [('%016X' % 0xD1, FK, 'main0_d', 'main0', sh(VF), sh(FF)), ('%016X' % 0xD2, K2A, 'main0_d', 'sAA_main0', sh(VF), sh(F2)),
+         ('%016X' % 0xD3, FK, 'main0_d', 'main0', sh(VF), sh(FF))]
+open(os.path.join(cd_, '.bg', 'plan.tsv'), 'w').write('# 表头\n' + ''.join('\t'.join(r) + '\n' for r in crows))
+c1 = L.s2a_onphone_pipelines_inpack(cd_.encode(), YF(), sm, ctypes.c_size_t(len(sm)))
+cst = json.load(open(os.path.join(cd_, 'bg_stats.json'))) if os.path.isfile(os.path.join(cd_, 'bg_stats.json')) else {}
+print('fs_shared', c1 == 0 and cst.get('built') == 3 and (cst.get('step') or {}).get('fs_lib_n') == 2, c1, cst.get('built'), (cst.get('step') or {}).get('fs_lib_n'))
 del os.environ['S2A_BG_LANES'], os.environ['S2A_PROGRESS']
 
 # 压缩件解压后应是归档（前 4 字节不是 lzfse 流的块头，而是解开的归档）
@@ -333,6 +343,7 @@ ck "⑭ 再调接着编完：P3 → P2 → P1 → P0（F 行按帧号、再 R �
 ck "⑭ 进度行写进出包进度文件：分步「直连库·基础管线」、末行 4/4" "grep -q '^inpack_prog True' <<< \"$out\""
 ck "⑭ 出包内编路数按段 7 控制器同一规则：1 ≤ 路数 ≤ 核数" "grep -q '^inpack_lanes True' <<< \"$out\""
 ck "⑭ 种子对按片元源码成组：X1 → X2 → Y1、1 路片元库只编 2 次（严格按名次要 3 次）" "grep -q '^inpack_group True' <<< \"$out\""
+ck "⑮ 片元库各路共用缓存：清单片元 A B A、1 路只编 2 次（单槽要 3 次）" "grep -q '^fs_shared True' <<< \"$out\""
 cat > "$T/probe.m" <<'M'
 // 查归档：库按 D 路字节 newLibraryWithData 载入（设备读法），描述同 build_pipeline_pair（只给两个函数描述）
 #import <Metal/Metal.h>

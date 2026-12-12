@@ -249,7 +249,7 @@ static S2ABpLane *g_lane0;   // 出包里逐对调（s2a_onphone_build_base_pipe
 // 顶点库缓存（12-09）：原先每对都从源码现编顶点库，同一支顶点配多少个片元就编多少遍；按源码 sha256 缓存（库可跨 MTL4Compiler 复用、归档只收管线二进制）。
 //   12-10 起按最近使用淘汰（LRU），总量按源码字节计、上限 S2A_BG_VS_CACHE_BYTES（缺省 256 MB；一段批库源码约 0.5 MB，载入后常驻约 0.54 MB，Mac 实测 32 段）。
 //   原先满 256 份整个清空：清单按片元段排、段内顶点段来回切，顶点段多于 256 时反复重编（按材质配对的 1.8 万对模拟要编 5050 次，放得下全部 352 段时 352 次）。
-//   片元库不用 LRU：清单片元段在外层（shader_build.py 排序），一段在一路里是连着的，单槽就是每段编一次；反过来顶点在外层，片元有两三千段、放不下，要重编上万次。
+//   片元库每路单槽 + 各路共用一份按字节 LRU 的缓存（见 g_fs_libs）：清单片元段在外层，一段在一路里是连着的，单槽就是每段编一次；被切到几路时共用缓存兜住。
 //   各路共用，锁只护字典，编译在锁外（两路同时缺同一份各编各的，后到的覆盖，结果相同）
 // 逐对分步计时（12-10：拆「每对 0.5 秒」花在哪）：顶点库编 / 片元库编 / 建管线 / 归档（落盘 + lzfse + 写）各自累计微秒与次数，各路共用、原子累加；
 //   bg_run 开头清零，bg_stats.json 的 step 记下（微秒）。只计成功走完的那一步
@@ -264,8 +264,16 @@ static os_unfair_lock g_vs_mu = OS_UNFAIR_LOCK_INIT;
 static uint64_t vs_cache_cap(void) { const char *e = getenv("S2A_BG_VS_CACHE_BYTES"); long long v = e ? atoll(e) : 0; return v > 0 ? (uint64_t)v : 256ull << 20; }
 static void vs_init(void) { if (!g_vs_libs) { g_vs_libs = [NSMutableDictionary dictionary]; g_vs_order = [NSMutableArray array]; g_vs_bytes = [NSMutableDictionary dictionary]; g_vs_total = 0; } }   // 调用方持 g_vs_mu
 static void vs_touch(NSData *k) { [g_vs_order removeObject:k]; [g_vs_order addObject:k]; }   // 调用方持 g_vs_mu
+// 片元库各路共用缓存（12-11）：每路单槽之外再按源码 sha256 共用一份、按源码字节 LRU（上限 S2A_BG_FS_CACHE_BYTES，缺省 64 MB ≈ 一百多段批库）。
+//   同一片元段的对被单元上限切到几路时（1535 对时约 32 对一单元），各路不再各编一遍；锁只护字典，编译在锁外（同顶点库）
+static NSMutableDictionary<NSData *, id<MTLLibrary>> *g_fs_libs; static NSMutableArray<NSData *> *g_fs_order;
+static NSMutableDictionary<NSData *, NSNumber *> *g_fs_bytes; static uint64_t g_fs_total;
+static uint64_t fs_cache_cap(void) { const char *e = getenv("S2A_BG_FS_CACHE_BYTES"); long long v = e ? atoll(e) : 0; return v > 0 ? (uint64_t)v : 64ull << 20; }
+static void fs_init(void) { if (!g_fs_libs) { g_fs_libs = [NSMutableDictionary dictionary]; g_fs_order = [NSMutableArray array]; g_fs_bytes = [NSMutableDictionary dictionary]; g_fs_total = 0; } }   // 调用方持 g_vs_mu
+static void fs_touch(NSData *k) { [g_fs_order removeObject:k]; [g_fs_order addObject:k]; }   // 调用方持 g_vs_mu
+static void fs_drop_all(void) { g_fs_libs = nil; g_fs_order = nil; g_fs_bytes = nil; g_fs_total = 0; }   // 调用方持 g_vs_mu
 
-void s2a_onphone_build_base_pipeline_end(void) { g_lane0 = nil; os_unfair_lock_lock(&g_vs_mu); g_vs_libs = nil; g_vs_order = nil; g_vs_bytes = nil; g_vs_total = 0; os_unfair_lock_unlock(&g_vs_mu); }
+void s2a_onphone_build_base_pipeline_end(void) { g_lane0 = nil; os_unfair_lock_lock(&g_vs_mu); g_vs_libs = nil; g_vs_order = nil; g_vs_bytes = nil; g_vs_total = 0; fs_drop_all(); os_unfair_lock_unlock(&g_vs_mu); }
 
 // 拉取式顶点 MSL 加上固定 top-level 拉取头（生成 _bp 壳的替身：这里直接以编译入口的
 // 名字重建函数，不依赖拉取库容器——MSL 里 main0/main0_d 已是翻译器出的拉取入口）
@@ -335,8 +343,13 @@ static int build_pipeline_pair(S2ABpLane *L,
         unsigned char fsha[CC_SHA256_DIGEST_LENGTH];
         CC_SHA256(fs_msl, (CC_LONG)fs_msl_len, fsha);
         id<MTLLibrary> flib = nil;
+        NSData *fk = [NSData dataWithBytes:fsha length:sizeof fsha];
         if (L->fsLib && !memcmp(fsha, L->fsSha, sizeof fsha)) flib = L->fsLib;
         else {
+            os_unfair_lock_lock(&g_vs_mu); fs_init(); flib = g_fs_libs[fk]; if (flib) fs_touch(fk); os_unfair_lock_unlock(&g_vs_mu);
+            if (flib) { L->fsLib = flib; memcpy(L->fsSha, fsha, sizeof fsha); }
+        }
+        if (!flib) {
             L->fsLib = nil;
             MTL4LibraryDescriptor *fld = [MTL4LibraryDescriptor new];
             fld.source = [[NSString alloc] initWithBytes:fs_msl length:fs_msl_len encoding:NSUTF8StringEncoding];
@@ -353,6 +366,17 @@ static int build_pipeline_pair(S2ABpLane *L,
             st_add(ST_FS, tf);
             L->fsLib = flib;
             memcpy(L->fsSha, fsha, sizeof fsha);
+            os_unfair_lock_lock(&g_vs_mu); fs_init();
+            if (!g_fs_libs[fk]) {
+                uint64_t cap = fs_cache_cap();
+                while (g_fs_order.count && g_fs_total + fs_msl_len > cap) {
+                    NSData *old = g_fs_order.firstObject; [g_fs_order removeObjectAtIndex:0];
+                    g_fs_total -= g_fs_bytes[old].unsignedLongLongValue; [g_fs_bytes removeObjectForKey:old]; [g_fs_libs removeObjectForKey:old];
+                }
+                g_fs_bytes[fk] = @(fs_msl_len); g_fs_total += fs_msl_len;
+            }
+            g_fs_libs[fk] = flib; fs_touch(fk);
+            os_unfair_lock_unlock(&g_vs_mu);
         }
         // 函数描述符（照探针 fdesc4）
         // 拉取入口的真名：批库（12-09 起 _bp 按批合编）里是 s<顶点键前 16 位>_<入口>，逐键编 / 旧包就是入口本名（同设备 nvn_hybrid.inc pull_fn）；
@@ -660,7 +684,7 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, int (*yield)(vo
                 }
             }
         });
-        os_unfair_lock_lock(&g_vs_mu); g_vs_libs = nil; os_unfair_lock_unlock(&g_vs_mu);
+        os_unfair_lock_lock(&g_vs_mu); g_vs_libs = nil; fs_drop_all(); os_unfair_lock_unlock(&g_vs_mu);
         double secs = CFAbsoluteTimeGetCurrent() - t0;
         [NSFileManager.defaultManager removeItemAtPath:stage0 error:nil];
         if (atomic_load(&swapped) || swapped_now()) {   // 换包：路径上已是另一份，这一轮作废——不写 bg_stats、不删 .bg/（新包的），由新包自己起一轮
