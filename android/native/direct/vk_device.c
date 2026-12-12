@@ -603,8 +603,10 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     // newBufferWithBytesNoCopy 就做到了）。这里只查 advertise + 对齐要求；是否启用由调用方按属性决定。
     out->has_external_memory_host = has_device_extension(out->physical, "VK_EXT_external_memory_host");
     if (out->has_external_memory_host) {
-        PFN_vkGetPhysicalDeviceProperties2 get2 = (PFN_vkGetPhysicalDeviceProperties2)
-            vkGetInstanceProcAddr(out->instance, "vkGetPhysicalDeviceProperties2");
+        // 实例申请 1.1、装载器低于 1.1 起局即拒：1.1 核心名必在；同一判定写法，申请版本改了也不用再改
+        const char *get2_name = s2a_vk_pick_entry(S2A_VK_APP_API_VERSION, VK_API_VERSION_1_1, "vkGetPhysicalDeviceProperties2",
+            1, "vkGetPhysicalDeviceProperties2KHR");
+        PFN_vkGetPhysicalDeviceProperties2 get2 = (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(out->instance, get2_name);
         if (get2) {
             VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {0};
             hp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
@@ -857,7 +859,8 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         if (!out->get_device_fault_info) S2A_DLOG("【红】VK_EXT_device_fault 已启用但缺少 vkGetDeviceFaultInfoEXT 入口\n");
     }
     if (hqr_enable) {
-        out->reset_query_pool = (PFN_vkResetQueryPoolEXT)vkGetDeviceProcAddr(out->device, "vkResetQueryPoolEXT");
+        out->reset_query_pool = (PFN_vkResetQueryPoolEXT)s2a_vk_dev_entry(out->device, s2a_vk_effective_api(out->properties.apiVersion),
+            VK_API_VERSION_1_2, "vkResetQueryPool", 1, "vkResetQueryPoolEXT");   // 走到这里 = 已启用 VK_EXT_host_query_reset
         out->host_query_reset_enabled = out->reset_query_pool != NULL;
     }
     S2A_DLOG("[s2a] vk host query reset: ext=%d feature=%d want=%d entry=%d enabled=%d\n",
@@ -894,8 +897,11 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
              out->properties.limits.maxPerStageDescriptorSampledImages, out->properties.limits.maxPerStageDescriptorSamplers,
              out->properties.limits.maxDescriptorSetSampledImages, out->properties.limits.maxDescriptorSetSamplers);
     if (indirect_count_ext) {
-        out->draw_indirect_count = (PFN_vkCmdDrawIndirectCountKHR)vkGetDeviceProcAddr(out->device, "vkCmdDrawIndirectCountKHR");
-        out->draw_indexed_indirect_count = (PFN_vkCmdDrawIndexedIndirectCountKHR)vkGetDeviceProcAddr(out->device, "vkCmdDrawIndexedIndirectCountKHR");
+        const uint32_t eff = s2a_vk_effective_api(out->properties.apiVersion);   // 走到这里 = 已启用 VK_KHR_draw_indirect_count
+        out->draw_indirect_count = (PFN_vkCmdDrawIndirectCountKHR)s2a_vk_dev_entry(out->device, eff, VK_API_VERSION_1_2,
+            "vkCmdDrawIndirectCount", 1, "vkCmdDrawIndirectCountKHR");
+        out->draw_indexed_indirect_count = (PFN_vkCmdDrawIndexedIndirectCountKHR)s2a_vk_dev_entry(out->device, eff, VK_API_VERSION_1_2,
+            "vkCmdDrawIndexedIndirectCount", 1, "vkCmdDrawIndexedIndirectCountKHR");
         out->draw_indirect_count_enabled = out->draw_indirect_count && out->draw_indexed_indirect_count;
     }
     vkGetDeviceQueue(out->device, out->queue_family, 0, &out->queue);
