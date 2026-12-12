@@ -495,7 +495,7 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
             if (!t_status) t_status = now;
             if (now - t_status >= 5000000000ull) {
                 if (nvn_vk_diag_report_window) nvn_vk_diag_report_window();
-                if (rp_shader_tally_window) rp_shader_tally_window();
+                if (rp_shader_tally_window) rp_shader_tally_window();   // 「程序累计」随分时窗口打（有变化才打）：全靠预热建好的局里也读得到
                 { char pb[1024]; if (rp_pipe_fail_summary(pb, sizeof pb)) nvn_plat_log(NVN_PLAT_LOG_INFO, "present", pb); }   // 图形管线失败分类：有新失败 / 新挡下的窗口才打
                 t_status = now;
             }
