@@ -867,7 +867,7 @@ static void vk_dq_init(VkDevice dev) {
     atomic_store_explicit(&g_dq_on, nvn_plat_flag("nvk_dq", 1) != 0, memory_order_relaxed);   // 起始值；之后由 dq_poll 在提交处跟着开关变
 }
 
-static void vk_dq_shutdown(void) {
+static DQ_U void vk_dq_shutdown(void) {
     // 录制线程跨会话沿用。先等本会话最后的记录做完，再清除尚未被提交取走的错误。
     vk_dq_drain();
     (void)dq_take_failure();
