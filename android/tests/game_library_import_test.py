@@ -55,7 +55,7 @@ STUBS = {
  public static final int MODE_PRIVATE=0; private static final java.util.Map<String,SharedPreferences> prefs=new java.util.HashMap<>();
  public SharedPreferences getSharedPreferences(String name,int mode){if(mode!=MODE_PRIVATE)throw new AssertionError("unexpected preference mode");
   String key=root.getAbsolutePath()+"/"+name; return prefs.computeIfAbsent(key,k->new MemoryPreferences());}
- public final String getString(int id,Object... args){if(id>=7&&id<=15||id>=113&&id<=115||id>=134&&id<=138||id>=193&&id<=197||id==9001)return "L"+id;   // 游戏库页面文案（115：导入进度；134–138：原地使用；193–197：装好的玩家句与原地核对进度；9001：面板「✕ 关闭」）
+ public final String getString(int id,Object... args){if(id>=7&&id<=15||id>=113&&id<=115||id>=134&&id<=138||id>=193&&id<=197||id==9001||id>=9401&&id<=9421)return "L"+id;   // 游戏库页面文案（115：导入进度；134–138：原地使用；193–197：装好的玩家句与原地核对进度；9401–9421：App 设置面板的第三方驱动 / GPU 就绪检查行，#2926；9001：面板「✕ 关闭」）
   if(id>=100&&id<113||id>=130&&id<=133)return id==100?"PLAYER_ERR "+java.util.Arrays.toString(args):"E"+id;   // PlayerError 玩家文案（130–133：原地读取的报错）；116–118 保存诊断不许被要
   throw new AssertionError("diagnostic string unexpectedly requested");}
  private static class MemoryPreferences implements SharedPreferences {
