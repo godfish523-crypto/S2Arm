@@ -3,12 +3,14 @@
 不读被测实现推：整块压的入口 programs._compress 换成一调就抛的桩，证明不经它；解出的 tar 逐条核名字与内容；zstd 帧头描述字节第 2 位（内容校验）为 1。"""
 import io
 import json
+import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # pack/jobs：单独发现本文件时也能 import 作业层模块
 import install
 import programs
 
