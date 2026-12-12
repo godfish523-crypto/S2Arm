@@ -21,7 +21,7 @@ __typeof__(backend_fixture_flag) nvn_plat_flag;
 #include <stdatomic.h>
 
 static nvn_gpu_err test_err;
-static int hoist, direct, rename_on, pass_open, passes;   // direct：nvk_mirror_direct_exact（直写证明，见 rp_buf.c mirror_direct_ok）；rename_on：nvk_mirror_rename（改名，绘制走只读解析）
+static int hoist, direct, pass_open, passes;   // direct：nvk_mirror_direct_exact（直写证明，见 rp_buf.c mirror_direct_ok）
 // 精确页区间通常让读过范围之间的空洞直接同步。用现有分配失败钩子进入
 // 粗粒度「全读过」分支，原有 off / gap / pending 断言才能实际覆盖前置判定。
 static int fail_readset_growth, failed_growths;
@@ -41,7 +41,6 @@ static uint64_t pf_take(int i) { uint64_t t[RP_PERF_N]; rp_perf_take(t); for (in
 int nvn_plat_flag(const char *key, int dflt) {
     if (!strcmp(key, "nvk_mirror_disjoint")) return hoist;
     if (!strcmp(key, "nvk_mirror_direct_exact")) return direct;
-    if (!strcmp(key, "nvk_mirror_rename")) return rename_on;
     return backend_fixture_flag(key, dflt);
 }
 
@@ -107,7 +106,7 @@ static void write_vertices(uint8_t *dst, int green) {
 static void draw_column(nvn_gpu_view view, nvn_gpu_pipe pipe, const void *guest, unsigned col) {
     nvn_gpu_buf mirror = NULL;
     uint64_t off = 0;
-    REQUIRE((rename_on ? rp_buf_resolve_ro : rp_buf_resolve)(g_cmd, (uint64_t)(uintptr_t)guest, 3 * 8 * sizeof(float), &mirror, &off));
+    REQUIRE(rp_buf_resolve(g_cmd, (uint64_t)(uintptr_t)guest, 3 * 8 * sizeof(float), &mirror, &off));
     if (!pass_open) {
         nvn_gpu_pass_desc pass = {0};
         pass.ncolor = 1;
@@ -261,18 +260,11 @@ int main(int argc, char **argv) {
     // 直写证明两臂（只开 nvk_mirror_direct_exact、不开前移）：direct = gap 的布局（第 3 页按粗粒度算本提交用过，字节上不相交）→ 应直写、不切遍、不进前置段；
     //   direct-overlap = overlap 的布局（第一笔真读了第 3 页那几个字节）→ 证明不成立，照旧录拷贝切遍，第一笔必须看到旧值
     const int dx = !strcmp(arm, "direct"), dx_overlap = !strcmp(arm, "direct-overlap");
-    // 改名三臂（nvk_mirror_rename 显式开 + 直写证明；真机缺省改名关）：都用 overlap 的布局——第一笔读了第 3 页、游戏随后改它、第三笔读新值。
-    //   rename = 第三笔改指暂存片：不录拷贝、不切遍；第一笔仍是旧值（红），第三笔新值（绿）
-    //   rename-merge = 之后一次可写口径的解析（拷一个字出来）落在改名区间：先合回镜像，拷出来的必须是新值
-    //   rename-gw = 之后 GPU 写登记碰到改名区间：撤改名、置旧；第四笔再读同一段必须是新值（重同步绕开 GPU 写），GPU 写照常落地
-    const int rn = !strcmp(arm, "rename"), rn_merge = !strcmp(arm, "rename-merge"), rn_gw = !strcmp(arm, "rename-gw");
-    REQUIRE(alias || overlap || pending || off || precise || dx || dx_overlap || rn || rn_merge || rn_gw || !strcmp(arm, "gap"));
-    const int any_rn = rn || rn_merge || rn_gw;
-    const int ov = overlap || dx_overlap || any_rn;
+    REQUIRE(alias || overlap || pending || off || precise || dx || dx_overlap || !strcmp(arm, "gap"));
+    const int ov = overlap || dx_overlap;
     fail_readset_growth = !alias && !ov && !precise;
-    hoist = !off && !dx && !dx_overlap && !any_rn;
-    direct = dx || dx_overlap || any_rn;
-    rename_on = any_rn;
+    hoist = !off && !dx && !dx_overlap;
+    direct = dx || dx_overlap;
     char why[256] = {0};
     REQUIRE(!s2a_vk_device_create(&g_dev, why, sizeof why));
     printf("device: %s (%s)\n", g_dev.properties.deviceName, g_dev.driver_name);
@@ -329,55 +321,23 @@ int main(int argc, char **argv) {
     write_vertices(target + 128, 1);
     draw_column(view, pipe, target + 128, 2);
     const int pre = g_pre != NULL;
-    const uint64_t rn_ok = pf_take(RP_PERF_BUF_RN_OK), rn_hit = pf_take(RP_PERF_BUF_RN_HIT);
-    uint32_t word = 0xffffffffu; const uint64_t gw_off = 4 * page - 4; const uint32_t gw_marker = 0x5eed1234u;
-    nvn_gpu_buf wbuf = rn_merge ? make_buf(4, NVN_GPU_MEM_SHARED, NULL) : NULL;
-    if (rn_merge) {   // 第 3 页顶点 0 的红分量（!green）：旧 1.0f、新 0
-        rp_pass_end(g_cmd);
-        copy_guest_word((const uint32_t *)(target + 4 * sizeof(float)), wbuf, 0);
-    }
-    struct sigaction gw_old;
-    if (rn_gw) {
-        // 第四笔重同步会把第 3 页重新保护；完成回调把 GPU 写落回这个字时缺页，交真实脏页钩子认领（同 alias 臂，只认这一个字）
-        struct sigaction act = {.sa_sigaction = alias_page_fault, .sa_flags = SA_SIGINFO};
-        REQUIRE(!sigaction(SIGSEGV, &act, &gw_old));
-        atomic_store(&landing_word, (uintptr_t)(guest + gw_off));
-        rp_pass_end(g_cmd);
-        prepare_write(guest + gw_off, sizeof gw_marker);
-        REQUIRE(rp_post_gpu_write((uint64_t)(uintptr_t)(guest + gw_off), sizeof gw_marker));
-        nvn_gpu_buf_write(g_cmd, mirror, gw_off, &gw_marker, sizeof gw_marker);
-        draw_column(view, pipe, target, 3);   // 改名已撤：重同步进镜像，读新值
-    }
-    const uint64_t rn_merged = pf_take(RP_PERF_BUF_RN_MERGE);
     rp_pass_end(g_cmd);
     nvn_gpu_copy_tex_buf(g_cmd, tex, 0, 0, NULL, readback, 0, WIDTH * 4, pixel_bytes);
     commit_mirror();
-    if (rn_gw) REQUIRE(!sigaction(SIGSEGV, &gw_old, NULL));
-    if (wbuf) { memcpy(&word, nvn_gpu_buf_cpu(wbuf), 4); nvn_gpu_buf_release(wbuf, NULL, NULL); }
 
     static const uint8_t row[WIDTH][4] = {{255, 0, 0, 255}, {255, 0, 0, 255},
                                            {0, 255, 0, 255}, {0, 0, 0, 255}};
-    static const uint8_t row_gw[WIDTH][4] = {{255, 0, 0, 255}, {255, 0, 0, 255},
-                                              {0, 255, 0, 255}, {0, 255, 0, 255}};
     const uint8_t *pixels = nvn_gpu_buf_cpu(readback);
     REQUIRE(pixels);
     unsigned bad = 0;
     for (int y = 0; y < HEIGHT; y++)
-        for (int x = 0; x < WIDTH; x++) bad += memcmp(pixels + 4 * (y * WIDTH + x), rn_gw ? row_gw[x] : row[x], 4) != 0;
+        for (int x = 0; x < WIDTH; x++) bad += memcmp(pixels + 4 * (y * WIDTH + x), row[x], 4) != 0;
     uint32_t landed = 0;
     memcpy(&landed, guest + 5 * page, sizeof landed);
-    uint32_t gw_landed = 0; memcpy(&gw_landed, guest + gw_off, sizeof gw_landed);
-    if (any_rn) {
-        printf("MIRROR_RENAME arm=%s made=%llu redirected=%llu merged=%llu word=%08x gw_landed=%08x\n", arm,
-               (unsigned long long)rn_ok, (unsigned long long)rn_hit, (unsigned long long)rn_merged, word, gw_landed);
-        CHECK(rn_ok >= 1 && rn_hit >= 1, "%s: rename not taken", arm);
-        CHECK(!rn_merge || (rn_merged == 1 && word == 0), "%s: merge-back wrong (word=%08x merged=%llu)", arm, word, (unsigned long long)rn_merged);
-        CHECK(!rn_gw || gw_landed == gw_marker, "%s: GPU write did not land", arm);
-    }
     printf("MIRROR_HOIST arm=%s pre=%d passes=%d draw1=%02x%02x%02x%02x bad_pixels=%u landed=%08x\n",
            arm, pre, passes, pixels[0], pixels[1], pixels[2], pixels[3], bad, landed);
-    const int want_pre = !off && !overlap && !pending && !precise && !dx && !dx_overlap && !any_rn;
-    const int want_passes = rn_gw ? 2 : precise || dx || rn || rn_merge ? 1 : 2 - want_pre;
+    const int want_pre = !off && !overlap && !pending && !precise && !dx && !dx_overlap;
+    const int want_passes = precise || dx ? 1 : 2 - want_pre;
     CHECK(!fail_readset_growth || failed_growths > 0, "%s: read-set allocation failure not exercised", arm);
     CHECK(pre == want_pre && passes == want_passes, "%s: wrong pre-submit placement / pass count", arm);
     CHECK(!bad, "%s: rendered bytes changed", arm);

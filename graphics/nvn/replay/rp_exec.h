@@ -222,7 +222,7 @@ enum { RP_PERF_SUBMIT_NS, RP_PERF_COMMIT_NS, RP_PERF_SUBS, RP_PERF_WAIT_NS, RP_P
        RP_PERF_POOL_F_NEW, RP_PERF_POOL_F_BG, RP_PERF_POOL_F_EV, RP_PERF_POOL_F_UPD,
        RP_PERF_POOL_D_SLOTS, RP_PERF_POOL_D_RES_NS, RP_PERF_POOL_D_UPD_NS, RP_PERF_POOL_D_LOCK_NS, RP_PERF_POOL_D_REPLAY,   // 增量组表拆账（12-09 vivo 一款大型 3D 游戏过场后：清零之后增量耗时仍 60 → 1500 ms/帧单调涨，先量再改）：
        //   补的槽数、锁外逐槽解析纳秒、后端换表纳秒、等 g_rmu 与锁内合计纳秒、锁外期间补进来的唤醒条数   // 整表重建的原因：没有同键旧表、换底纪元变了（含建表期间被判作废）、登记事件超日志或全局清空、增量补丁做不成
-       RP_PERF_BUF_CP_SUB, RP_PERF_BUF_CP_FENCE, RP_PERF_BUF_CP_BOTH, RP_PERF_BUF_CP_LAND, RP_PERF_BUF_CP_CLR, RP_PERF_BUF_CP_KB, RP_PERF_BUF_DX_OK, RP_PERF_BUF_DX_GAP, RP_PERF_BUF_DX_LOST, RP_PERF_BUF_DX_CUR, RP_PERF_BUF_DX_FLIGHT, RP_PERF_BUF_RN_OK, RP_PERF_BUF_RN_KB, RP_PERF_BUF_RN_HIT, RP_PERF_BUF_RN_MERGE, RP_PERF_BUF_RN_FAIL,   // 改名（nvk_mirror_rename）：建块 / KB / 改指次数 / 合回次数 / 分配失败退回拷贝
+       RP_PERF_BUF_CP_SUB, RP_PERF_BUF_CP_FENCE, RP_PERF_BUF_CP_BOTH, RP_PERF_BUF_CP_LAND, RP_PERF_BUF_CP_CLR, RP_PERF_BUF_CP_KB, RP_PERF_BUF_DX_OK, RP_PERF_BUF_DX_GAP, RP_PERF_BUF_DX_LOST, RP_PERF_BUF_DX_CUR, RP_PERF_BUF_DX_FLIGHT,
          // 直写证明（nvk_mirror_direct_exact）：成立 / 区间记不全 / 历史挤出 / 与本提交相交 / 与还没做完的提交相交   // 池镜像同步没能直写、录成 GPU 拷贝的段数，按原因（rp_buf.c sync_cpu_run）：本次提交已用过这几页（上一次用它的提交已完成）/ 上一次用它的提交没完成 / 两者都是 / 正在落地 / 待折清图重叠；KB：录拷贝的总量
        RP_PERF_N };   // P_CONT：同目标续接命中的 SET_RT 次数；P_CLEARONLY：一笔绘制都没有的通道数；P_PARK：记进挂起表的待折清除条数；BIND_FAST：整组绑定直接沿用没重建；TEX_EPOCH：贴图内容检查按纪元跳过的次数；PC_HIT/MISS：后端开通道缓存命中 / 新建   /* FX_*：做完时要写回游戏内存的提交数，和各类回写的个数（事件 / 计数器报告 / 遮挡事件 / 显卡写缓冲） */   // TEX_UP_*：贴图整张上传的次数与千字节；BUF_SYNC_KB：池镜像同步的千字节   // P_*：通道的构成（见 rp_pass.c rp_pass_end）   // D_*：一笔绘制里各步（见 rp_draw.c）
 void rp_perf_add(int i, uint64_t v);
@@ -355,11 +355,6 @@ void rp_pass_superset_allow(int ok);
 const tex_t *rp_pass_slot_tex(int i);
 uint64_t rp_pass_superset_count(void);
 void rp_pass_reload_report(void);
-void rp_buf_seg_end(void);   // 中途交段之后（rp_exec.c）：改名作废（rp_buf.c）
-nvn_gpu_cmd rp_seg_cmd(void);   // 当前后端段（rp_exec.c）；不在提交里为 NULL
-int rp_buf_resolve_ro(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf *buf, uint64_t *off);   // 只读绑定的解析：可改指改名暂存块（nvk_mirror_rename）
-int rp_buf_resolve_multi_ro(int n, const uint64_t *addr, const uint64_t *len, nvn_gpu_buf *buf, uint64_t *off, unsigned char *ok);
-void rp_buf_cur_who_report(char *b, size_t n, double frames);   // nvk_mirror_cur_who：本提交已用而录拷贝的触发点（rp_buf.c）
 void rp_buf_mirror_hoist_report(char *b, size_t n);   // nvk_mirror_disjoint 退回原因分账（rp_buf.c）     // 诊断 nvk_diag_reload：上屏时打出最近一帧的通道序列与反复载入
 void rp_pass_slot_size(int i, uint32_t *w, uint32_t *h);   // 颜色槽 i 的视图尺寸（像素；块压缩基底配一块当一个像素的视图时按块数）
 void rp_pass_noatt_size(uint32_t *w, uint32_t *h);   // 当前是无附件通道时给它的帧缓冲尺寸（缺省视口 / 裁剪夹取用）；不是就不动 *w *h

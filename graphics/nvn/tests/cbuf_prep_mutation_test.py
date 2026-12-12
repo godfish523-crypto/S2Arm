@@ -18,7 +18,7 @@ OUT.mkdir(parents=True, exist_ok=True)
 CC = os.environ.get('CC', 'cc')
 DRAW = 'graphics/nvn/replay/rp_draw.c'
 
-PREP = 'if (rp_buf_resolve_ro(c, ub->addr, len, &mb, &mo)) { g_ub_buf[st][i] = mb; g_ub_off[st][i] = mo; g_ub_ok[st][i] = 1; }'
+PREP = 'if (rp_buf_resolve(c, ub->addr, len, &mb, &mo)) { g_ub_buf[st][i] = mb; g_ub_off[st][i] = mo; g_ub_ok[st][i] = 1; }'
 # 图形阶段「只用准备阶段给的镜像、不在通道内现场解析」的限定（#2380 起在 cbuf_mirror 里；带上下一行注释，这行在文件里不唯一）
 GUARD = '''    if (st < RP_PROG_STAGES) {
         // Resolving again inside a graphics pass could end it via rp_xfer_cmd.'''
@@ -28,10 +28,10 @@ HOLD = '''                    if (!ub->addr || !ub->size) continue;
                     if (!rp_buf_gpu_pending(ub->addr, ub->size)) continue;   // 没有 GPU 待写回：照旧暂存，不需要镜像'''
 
 mutations = [
-    ('撤掉准备阶段的预解析（回到修前：发绑定时才发现待写回）', [(PREP, 'if (0 && rp_buf_resolve_ro(c, ub->addr, len, &mb, &mo)) { g_ub_buf[st][i] = mb; g_ub_off[st][i] = mo; g_ub_ok[st][i] = 1; }')],
+    ('撤掉准备阶段的预解析（回到修前：发绑定时才发现待写回）', [(PREP, 'if (0 && rp_buf_resolve(c, ub->addr, len, &mb, &mo)) { g_ub_buf[st][i] = mb; g_ub_off[st][i] = mo; g_ub_ok[st][i] = 1; }')],
      'uniform_gpu_pending_unprepared") == 0'),   # 撤掉预解析后：主场景这一笔走「不解析 + 记账」兜底
     ('准备阶段解析不出来时又允许在通道内现场解析（去掉「只许计算阶段」的限定）',
-     [(PREP, 'if (0 && rp_buf_resolve_ro(c, ub->addr, len, &mb, &mo)) { g_ub_buf[st][i] = mb; g_ub_off[st][i] = mo; g_ub_ok[st][i] = 1; }'),
+     [(PREP, 'if (0 && rp_buf_resolve(c, ub->addr, len, &mb, &mo)) { g_ub_buf[st][i] = mb; g_ub_off[st][i] = mo; g_ub_ok[st][i] = 1; }'),
       (GUARD, '''    if (0) {
         // Resolving again inside a graphics pass could end it via rp_xfer_cmd.''')],   # 去掉限定：图形阶段没准备也落到 rp_buf_resolve 现场解析
      'uniform_gpu_pending_unprepared") == 1'),   # 去掉限定后：兜底场景会在通道内解析，记账没了

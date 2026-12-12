@@ -126,7 +126,6 @@ void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, int ok, const ui
     (void)pool_key; (void)id; (void)ok; (void)staged; CHECK(0);
 }
 void rp_buf_frame_flip(void) {}
-void rp_buf_seg_end(void) {}   // 中途交段后改名作废（rp_exec.c seg_cut → rp_buf.c）：本测试只测计时，不链 rp_buf.c
 void rp_buf_hold_begin(void) {}   // 本测试只测计时：回放窗口（池销毁的镜像缓冲延后放）在 t_nvn_replay / 隔离夹具里测
 void rp_buf_hold_end(void) {}
 // 回放核心与 S2Harmony 合成一份后 rp_exec.c 多引用的外部件（本测试只测计时，全给空实现）

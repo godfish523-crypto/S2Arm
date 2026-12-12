@@ -37,7 +37,7 @@ export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
 failed=0
 for dq in 0 1; do
     if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; else unset S2A_TEST_NVK_DQ; fi
-    for arm in off gap precise-gap overlap pending alias direct direct-overlap rename rename-merge rename-gw; do
+    for arm in off gap precise-gap overlap pending alias direct direct-overlap; do
         marker='^MIRROR_HOIST '
         if [ "$arm" = alias ]; then marker='^VPOOL_ALIAS '; fi
         log="$out/dq$dq-$arm.log"
@@ -68,20 +68,6 @@ if cmp -s "$repo/graphics/nvn/replay/rp_buf.c" "$mut/rp_buf.c"; then echo '【�
     if [ "$rc" -eq 0 ] || ! grep -q 'direct-overlap: rendered bytes changed' "$out/mut.log"; then
         echo "【红】直写证明负对照没有红在像素上 rc=$rc" >&2; cat "$out/mut.log" >&2; failed=1
     else echo '直写证明负对照：按预期红（第一笔读到新值）'; fi
-fi
-# 负对照：改名建了块却不改指（第三笔照读镜像）→ rename 臂第三笔读到旧值，必须红在「rendered bytes changed」
-sed 's|^    // 改指：最新一块相交的整段包住.*$|&\n    if (1) return 0;|' "$repo/graphics/nvn/replay/rp_buf.c" > "$mut/rp_buf_rn.c"
-if cmp -s "$repo/graphics/nvn/replay/rp_buf.c" "$mut/rp_buf_rn.c"; then echo '【红】改名负对照：变异没打上' >&2; failed=1; else
-    msrc=(); for f in "${src[@]}"; do if [ "$f" = graphics/nvn/replay/rp_buf.c ]; then msrc+=("$mut/rp_buf_rn.c"); else msrc+=("$repo/$f"); fi; done
-    cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unreachable-code \
-        -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 \
-        "${inc[@]}" "${msrc[@]}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test_mut_rn"
-    unset S2A_TEST_NVK_DQ
-    rc=0; timeout 20 "$out/test_mut_rn" "$out/shaders" rename > "$out/mut_rn.log" 2>&1 || rc=$?
-    grep '^MIRROR_HOIST ' "$out/mut_rn.log" || true
-    if [ "$rc" -eq 0 ] || ! grep -q 'rename: rendered bytes changed' "$out/mut_rn.log"; then
-        echo "【红】改名负对照没有红在像素上 rc=$rc" >&2; cat "$out/mut_rn.log" >&2; failed=1
-    else echo '改名负对照：按预期红（不改指第三笔读到旧值）'; fi
 fi
 echo '【负对照结束】'
 exit "$failed"

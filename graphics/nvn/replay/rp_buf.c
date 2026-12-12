@@ -10,7 +10,6 @@
 #define _GNU_SOURCE 1   // process_vm_readv
 #endif
 #include "rp_exec.h"
-#include "rp_rec.h"
 #include "rp_cpu_peek.h"
 #include "rp_res.h"
 #include "rp_gw_cover.h"
@@ -80,7 +79,6 @@ struct shadow { const uint8_t *mem; uint64_t size; struct mirror m[2]; uint64_t 
                 uint32_t lgen; };   // 这个池开始落地的次数（nvk_land_check 用来区分「游戏写的」和「别的回写盖的」）
 static int g_mirror_cur;   // 现在用第几份；只在提交锁里改（Finish 与提交互斥）
 static pthread_mutex_t g_bmu = PTHREAD_MUTEX_INITIALIZER;
-static void rn_gw_kill(const struct shadow *s, uint64_t lo, uint64_t hi);   // 改名（见「改名」一节）
 static pthread_cond_t g_land_cv = PTHREAD_COND_INITIALIZER;
 static nvn_hmap g_shadow = {.klen = 8};   // 池起点 → struct shadow *
 // 和 g_shadow 共用 g_bmu；只有已建好第一份镜像的条目可以进入这里。
@@ -517,7 +515,6 @@ static uint64_t gpu_write_note(uint64_t addr, uint64_t len, uint64_t copy_len, u
     struct shadow *s = shadow_get(mem, size); uint64_t id = 0;
     if (s) {
         const uint64_t off = addr - (uint64_t)(uintptr_t)mem, sub = rp_sub_serial();
-        rn_gw_kill(s, off, off + len);   // GPU 要写改名区间：撤掉改名、置旧（重同步绕开未落地写）
         int compute_only = mirror && mirror_off == off;
         rp_perf_add(RP_PERF_GW_REG_N, 1); rp_perf_add(RP_PERF_GW_REG_KB, len / 1024);
         if (merged && merge_on) {
@@ -938,138 +935,6 @@ static void rec_page(const char *what, const struct shadow *s, const struct mirr
                           (unsigned long long)((s->page0 >> 12) + j * (nvn_dirty_page_size() >> 12)), (int)(m - s->m), extra);
     rp_rec_note(b);
 }
-// ---------- 改名（开关 nvk_mirror_rename，缺省关：读开关处 g_rn_on 那一行写了原因）----------
-// 同一提交里游戏改了前面绘制读过的字节：直写会改掉前面绘制的输入，原路只能录 GPU 拷贝（每组一道全屏障、切遍，12-10 MateBook 每帧约 20 段）。
-// 改名：只读绑定（顶点 / 索引 / 常量 / 间接参数，经 rp_buf_resolve_ro）解析到这样的页时，不动镜像，把游戏内存里整段绑定范围（按页取整）
-// 拷进本段的暂存片，这段之后的只读绑定凡整段落在里面的都改指暂存片；之前录的绘制照旧读镜像里的旧值。
-// 镜像这几页没拿到新内容：改名作废（换段 / 提交收尾）时把这几页置旧，下次用到照常同步（那时可直写或走直写证明）。
-// 不改名、照原路的情形（建块前判）：与未落地 GPU 写相交（新值只在镜像里）、正在落地、待折清图、超长、开关关。
-// 之后要用到改名区间、但不能改指（可写绑定、只部分落在里面）：先把改名块按建块先后录 GPU 拷贝合回镜像、撤掉改名，再照原路解析。
-// GPU 写登记（rp_buf_gpu_write_note*）碰到改名区间：撤掉改名并置旧那几页（重同步时 sync_write 绕开未落地写，字节先后不变）。
-enum { RN_N = 32 };
-struct rn_ent { struct shadow *s; struct mirror *m; uint64_t lo, hi, seg; nvn_gpu_slice sl; };
-static struct rn_ent g_rn[RN_N]; static int g_rn_n;   // 按建块先后；全部持 g_bmu
-static int g_rn_on = -1; static uint64_t g_rn_max = 1 << 20;
-static int g_rn_ok, g_rn_pend;
-// 读数（nvk_mirror_cur_who）：「本提交已用」照录拷贝时，这次解析为什么没交给改名
-enum { RNW_NOT_RO, RNW_OFF, RNW_CMD, RNW_ALIAS, RNW_BIG, RNW_MODE, RNW_GW, RNW_LAND, RNW_CLR, RNW_N };
-static int g_rn_why; static uint64_t g_rn_why_n[RNW_N];   // 本次解析允许改名 / sync_cpu_run 把「本提交已用」的页留给改名（没录拷贝、没写镜像）
-static void mirror_pages_stale(const struct shadow *s, struct mirror *m, uint64_t lo, uint64_t hi) {   // 镜像内 [lo, hi) 这几页作废，下次使用重同步
-    const size_t ps = nvn_dirty_page_size();
-    const uint64_t a = (uint64_t)(uintptr_t)s->mem + lo, p = (a - s->page0) / ps, q = (a + (hi - lo) - 1 - s->page0) / ps;
-    if (m->path == MP_LOG && p < s->npages) stale_set(m, p, q < s->npages ? q : s->npages - 1);
-    for (uint64_t k = p; k <= q && k < s->npages; k++) m->synced[k] = 0;
-}
-static void rn_span(const struct shadow *s, uint64_t lo, uint64_t hi, uint64_t *pa, uint64_t *pb) {   // 镜像内 [lo, hi) 按宿主页取整、裁到池
-    const size_t ps = nvn_dirty_page_size(); const uint64_t base = (uint64_t)(uintptr_t)s->mem;
-    uint64_t a = (base + lo - s->page0) / ps * ps + s->page0, b = (base + hi - s->page0 + ps - 1) / ps * ps + s->page0;
-    *pa = a < base ? 0 : a - base; *pb = b - base > s->size ? s->size : b - base;
-}
-static void rn_drop(int k, int stale) {
-    if (stale) mirror_pages_stale(g_rn[k].s, g_rn[k].m, g_rn[k].lo, g_rn[k].hi);
-    memmove(&g_rn[k], &g_rn[k + 1], (size_t)(g_rn_n - k - 1) * sizeof g_rn[0]); g_rn_n--; ep_bump();
-}
-static void rn_gw_kill(const struct shadow *s, uint64_t lo, uint64_t hi) {
-    for (int k = g_rn_n - 1; k >= 0; k--) if (g_rn[k].s == s && g_rn[k].lo < hi && lo < g_rn[k].hi) rn_drop(k, 1);
-}
-static void rn_purge_dead(void) {   // 换段了：暂存片随段回收，改名作废、置旧
-    if (!g_rn_n) return;
-    const uint64_t sg = rp_seg_serial();
-    for (int k = g_rn_n - 1; k >= 0; k--) if (g_rn[k].seg != sg) rn_drop(k, 1);
-}
-static void rn_forget_shadow(const struct shadow *s) {   // 池销毁：不置旧（镜像随池走）
-    for (int k = g_rn_n - 1; k >= 0; k--) if (g_rn[k].s == s) rn_drop(k, 0);
-}
-// 镜像 m 内 [lo, hi) 用不了改名（可写 / 部分落在里面）：把这份镜像的全部改名块按先后录拷贝合回镜像、撤掉。合回之后镜像这几页就是新内容，不置旧。
-static void rn_merge(struct mirror *m) {
-    for (int k = 0; k < g_rn_n;) {
-        if (g_rn[k].m != m) { k++; continue; }
-        uint64_t last = rp_sub_serial(); nvn_gpu_cmd xc = rp_xfer_cmd(&last);
-        if (xc) { nvn_gpu_buf_write(xc, m->buf, g_rn[k].lo, g_rn[k].sl.cpu, g_rn[k].hi - g_rn[k].lo); mirror_touch(m, g_rn[k].lo, g_rn[k].hi); rp_perf_add(RP_PERF_BUF_RN_MERGE, 1); rn_drop(k, 0); }
-        else rn_drop(k, 1);   // 录不了拷贝：置旧，下次重同步
-    }
-}
-// 解析前：这段要用的 [lo, hi) 与这份镜像的改名块的关系。返回 1 = 最新相交的那块整段包住它且只读（之后改指）；0 = 不相交或已合回。
-static int rn_before(struct mirror *m, uint64_t lo, uint64_t hi, int ro) {
-    for (int k = g_rn_n - 1; k >= 0; k--) {
-        if (g_rn[k].m != m || g_rn[k].hi <= lo || hi <= g_rn[k].lo) continue;
-        if (ro && g_rn[k].lo <= lo && hi <= g_rn[k].hi) return 1;
-        rn_merge(m); return 0;
-    }
-    return 0;
-}
-// 解析后：sync 留了页给改名 → 建块（失败退回：整段录拷贝进镜像）；然后找最新包住 [lo, hi) 的块给出改指。
-static int rn_after(struct shadow *s, struct mirror *m, uint64_t lo, uint64_t hi, nvn_gpu_buf *buf, uint64_t *off) {
-    if (g_rn_pend) {
-        g_rn_pend = 0;
-        uint64_t a, b; rn_span(s, lo, hi, &a, &b);
-        nvn_gpu_cmd c = rp_seg_cmd(); nvn_gpu_slice sl; memset(&sl, 0, sizeof sl); nvn_gpu_err e = {0};
-        if (g_rn_n < RN_N && c && nvn_gpu_ok(nvn_gpu_arena_alloc(c, b - a, 256, &sl, &e)) && sl.cpu) {
-            memcpy(sl.cpu, s->mem + a, (size_t)(b - a));
-            g_rn[g_rn_n++] = (struct rn_ent){s, m, a, b, rp_seg_serial(), sl}; ep_bump();
-            rp_perf_add(RP_PERF_BUF_RN_OK, 1); rp_perf_add(RP_PERF_BUF_RN_KB, (b - a) / 1024);
-        } else {   // 退回原路：整段录拷贝（已核对与未落地写、落地、清图都不相交，游戏内存就是这段的真值）
-            rp_perf_add(RP_PERF_BUF_RN_FAIL, 1);
-            uint64_t last = rp_sub_serial(); nvn_gpu_cmd xc = rp_xfer_cmd(&last);
-            if (xc) sync_write(xc, NULL, s, m, a, b); else mirror_pages_stale(s, m, a, b);
-            return 0;
-        }
-    }
-    // 改指：最新一块相交的整段包住 [lo, hi) 就给暂存片（单测负对照在这行后面插「不改指」）
-    for (int k = g_rn_n - 1; k >= 0; k--) {
-        if (g_rn[k].m != m || g_rn[k].hi <= lo || hi <= g_rn[k].lo) continue;
-        if (g_rn[k].lo <= lo && hi <= g_rn[k].hi) { *buf = g_rn[k].sl.buf; *off = g_rn[k].sl.off + (lo - g_rn[k].lo); rp_perf_add(RP_PERF_BUF_RN_HIT, 1); return 1; }
-        return 0;   // 不该到这：rn_before 已合回
-    }
-    return 0;
-}
-// 这次只读解析能不能改名：整段（按页取整）与未落地 GPU 写、正在落地、待折清图都不相交，长度不超上限，有当前段。
-static int rn_why(const struct shadow *s, uint64_t lo, uint64_t hi) {   // 0 = 能改名，否则 RNW_* + 1
-    if (g_rn_on <= 0) return RNW_OFF + 1;
-    if (!rp_seg_cmd() || !rp_rec_on_default()) return RNW_CMD + 1;   // 没有当前段 / 不在缺省录制上下文（并行录制的 worker）
-    // 别名池不拦：地址解析前已按别名表换成物理地址；暂存片拷的是物理池此刻的字节，和原路录拷贝取值的时刻、来源相同；
-    // 经虚拟地址的 CPU 写不进物理页保护，原路靠「提交内首次访问整段置旧」（resolve_locked alias_stale）兜，改名沿用同一时机，不比原路弱。
-    // 12-10 MateBook 实测：别名表常年非空，按池拦会把本提交已用的 15.5–16.1 段/帧全挡在改名外。
-    if (hi - lo > g_rn_max) return RNW_BIG + 1;
-    if (g_exact_mode) return RNW_MODE + 1;
-    uint64_t a, b; rn_span(s, lo, hi, &a, &b);
-    if (!gw_disjoint(s, a, b)) return RNW_GW + 1;
-    if (s->landing > s->nlr) return RNW_LAND + 1;
-    for (int k = 0; k < s->nlr; k++) if (s->lr[k].off < b && a < s->lr[k].off + s->lr[k].len) return RNW_LAND + 1;
-    if (&rp_tex_clear_active && rp_tex_clear_active) return RNW_CLR + 1;   // 有待折清图：不判重叠，整次不改名
-    return 0;
-}
-
-// 诊断开关 nvk_mirror_cur_who（缺省关）：「本提交已用」录成拷贝的那些同步，是哪个解析调用点触发的（返回地址按库内偏移归账）。
-// 用来定改名（同提交重叠改指暂存块）该接在哪类绑定上：只读绑定（顶点 / 索引 / 常量 / 间接参数）才能改指，可写的存储缓冲不能。
-static int g_who_on = -1; static const void *g_res_ra;
-enum { WHO_N = 12 };
-static struct { const void *ra; uint64_t n, kb; } g_who[WHO_N]; static uint64_t g_who_other;
-static void who_note(uint64_t bytes) {
-    if (!g_res_ra) return;
-    for (int k = 0; k < WHO_N; k++) {
-        if (g_who[k].ra == g_res_ra) { g_who[k].n++; g_who[k].kb += bytes / 1024; return; }
-        if (!g_who[k].ra) { g_who[k].ra = g_res_ra; g_who[k].n = 1; g_who[k].kb = bytes / 1024; return; }
-    }
-    g_who_other++;
-}
-void rp_buf_cur_who_report(char *b, size_t n, double frames) {
-    if (!n) return;
-    b[0] = 0;
-    if (g_who_on <= 0 || frames <= 0) return;
-    pthread_mutex_lock(&g_bmu);
-    // 地址按「相对 rp_buf_cur_who_report」给：对未剥离库的符号表加上这个函数的地址就是库内偏移（不引 dlfcn，单测按 POSIX 编）
-    size_t o = (size_t)snprintf(b, n, "本提交已用而录拷贝的触发点（每帧；相对 rp_buf_cur_who_report）：");
-    for (int k = 0; k < WHO_N && g_who[k].ra && o < n; k++) {
-        o += (size_t)snprintf(b + o, n - o, "%+lld %.1f 段 %.0f KB；", (long long)((intptr_t)g_who[k].ra - (intptr_t)(uintptr_t)rp_buf_cur_who_report), (double)g_who[k].n / frames, (double)g_who[k].kb / frames);
-    }
-    if (g_who_other && o < n) o += (size_t)snprintf(b + o, n - o, "表外 %.1f 段；", (double)g_who_other / frames);
-    static const char *const wn[RNW_N] = {"非只读", "开关关", "无当前段", "别名池", "超长", "前移模式", "撞未落地写", "落地中", "待折清图"};
-    if (o < n) o += (size_t)snprintf(b + o, n - o, "没交给改名：");
-    for (int k = 0; k < RNW_N && o < n; k++) if (g_rn_why_n[k]) o += (size_t)snprintf(b + o, n - o, "%s %.1f ", wn[k], (double)g_rn_why_n[k] / frames);
-    memset(g_who, 0, sizeof g_who); g_who_other = 0; memset(g_rn_why_n, 0, sizeof g_rn_why_n);
-    pthread_mutex_unlock(&g_bmu);
-}
 static inline void sync_cpu_run(struct shadow *s, struct mirror *m, const uint8_t *mem, uint64_t size, uint64_t i, uint64_t j) {
         const size_t ps = nvn_dirty_page_size();
         uintptr_t a = s->page0 + (uintptr_t)(i * ps), b = s->page0 + (uintptr_t)((j + 1) * ps);   // 这一串脏页，裁到池的范围
@@ -1092,17 +957,10 @@ static inline void sync_cpu_run(struct shadow *s, struct mirror *m, const uint8_
             rp_perf_add(why ? why : RP_PERF_BUF_DX_OK, 1);
             if (!why) d = nvn_gpu_buf_cpu(m->buf);   // 下面照直写走：写完记本提交用过这几页
         }
-        if (!d && !no_direct && g_rn_ok && used_here && !landing && !cleared) {   // 改名接手（nvk_mirror_rename）：不录拷贝、不写镜像，解析末尾整段拷进暂存片
-            g_rn_pend = 1;
-            for (uint64_t k = i; k <= j; k++) { m->synced[k] = st; m->sub[k] = last; }
-            g_sync_runs++;
-            return;
-        }
         if (!d && !no_direct) {   // 读数：没能直写的原因（12-10 抓帧：这些拷贝每组前一道全屏障，占 GPU 22%）
             rp_perf_add(landing ? RP_PERF_BUF_CP_LAND : cleared ? RP_PERF_BUF_CP_CLR : used_here && !prev_done ? RP_PERF_BUF_CP_BOTH
                         : used_here ? RP_PERF_BUF_CP_SUB : RP_PERF_BUF_CP_FENCE, 1);
             rp_perf_add(RP_PERF_BUF_CP_KB, (b - a) / 1024);
-            if (used_here && !landing && !cleared && g_who_on > 0) { who_note(b - a); if (g_rn_why > 0) g_rn_why_n[g_rn_why - 1]++; }
         }
         rec_page(d ? "直写" : "录拷贝", s, m, i, j, d ? 0 : (last == rp_sub_serial() ? 2 : 1));   // 录拷贝 附 2 = 主段（本次提交用过），1 = 前置段
         if (d) {
@@ -1265,7 +1123,7 @@ static int resolve_inner(uint64_t addr, uint64_t len, const uint8_t *mem, uint64
     return resolve_part_locked(addr, len, mem, size, s, m, 1);   // 日志不可用（不受写跟踪 / 重叠池 / 跟踪不可靠 / 开关关）
 }
 // 返回这一段用的镜像（就是刚同步过的那一份），解析不出来返回 NULL。调用方直接用它，不再各查一次池镜像表、各挑一次镜像。
-static struct mirror *resolve_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size, int ro, nvn_gpu_buf *rbuf, uint64_t *roff) {
+static struct mirror *resolve_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size) {
     struct shadow *s = shadow_get(mem, size);
     if (!s) { g_exact_unknown = 1; return NULL; }
     // 整段先选一次镜像：未落地的 GPU 写可能只覆盖其中一个摘要块。
@@ -1280,14 +1138,7 @@ static struct mirror *resolve_locked(uint64_t addr, uint64_t len, const uint8_t 
         m->alias_sub = rp_sub_serial();
     }
     { const size_t ps0 = nvn_dirty_page_size(); rec_page(m->path == MP_LOG ? "解析·日志路" : "解析·逐页路", s, m, ((uintptr_t)addr - s->page0) / ps0, ((uintptr_t)addr + len - 1 - s->page0) / ps0, (int)(len > 0xffffff ? 0xffffff : len)); }
-    const uint64_t rlo = addr - (uint64_t)(uintptr_t)mem, rhi = rlo + len;
-    rn_purge_dead();
-    if (g_rn_n) (void)rn_before(m, rlo, rhi, ro);   // 不能改指的先合回；能改指的解析完再给
-    g_rn_why = ro ? rn_why(s, rlo, rhi) : RNW_NOT_RO + 1; g_rn_ok = !g_rn_why; g_rn_pend = 0;
     int ok = resolve_inner(addr, len, mem, size, s, m);
-    g_rn_ok = 0;
-    if (ok) { *rbuf = m->buf; *roff = rlo; if (g_rn_pend || g_rn_n) (void)rn_after(s, m, rlo, rhi, rbuf, roff); }
-    else if (g_rn_pend) { g_rn_pend = 0; mirror_pages_stale(s, m, rlo, rhi); }
     if (ok) {
         const size_t ps = nvn_dirty_page_size();
         uint64_t lo = ((uintptr_t)addr - s->page0) / ps, hi = ((uintptr_t)addr + len - 1 - s->page0) / ps;
@@ -1302,8 +1153,7 @@ static struct mirror *resolve_locked(uint64_t addr, uint64_t len, const uint8_t 
 // 用来构造「准备阶段给不出镜像」这条只能靠故障注入覆盖的路径。
 int rp_test_buf_resolve_block(void) __attribute__((weak));
 
-void rp_buf_seg_end(void) { if (!__atomic_load_n(&g_rn_n, __ATOMIC_RELAXED)) return; pthread_mutex_lock(&g_bmu); rn_purge_dead(); pthread_mutex_unlock(&g_bmu); }
-static int resolve_one(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf *buf, uint64_t *off, int ro, const void *ra) {
+int rp_buf_resolve(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf *buf, uint64_t *off) {
     if (rp_test_buf_resolve_block && rp_test_buf_resolve_block()) { mirror_unknown_address(); return 0; }
     addr = buf_address(addr, len);
     if (&rp_tex_clear_active && rp_tex_clear_active && rp_pass_tex_clear_before_buf)
@@ -1318,20 +1168,16 @@ static int resolve_one(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf *
         if (len) mirror_unknown_address();
         nvn_unimpl("buf", "address_outside_pools", (const void *)(uintptr_t)addr); return 0; }
     pthread_mutex_lock(&g_bmu);
-    g_res_ra = ra;
-    nvn_gpu_buf rb = NULL; uint64_t ro_ = 0;
-    const struct mirror *m = resolve_locked(addr, len, mem, size, ro, &rb, &ro_);
+    const struct mirror *m = resolve_locked(addr, len, mem, size);
     if (m) {
-        if (buf) *buf = rb;
-        if (off) *off = ro_;
+        if (buf) *buf = m->buf;
+        if (off) *off = addr - (uint64_t)(uintptr_t)mem;
     }
     pthread_mutex_unlock(&g_bmu);
     return m != NULL;
 }
-int rp_buf_resolve(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf *buf, uint64_t *off) { return resolve_one(c, addr, len, buf, off, 0, __builtin_return_address(0)); }
-int rp_buf_resolve_ro(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf *buf, uint64_t *off) { return resolve_one(c, addr, len, buf, off, 1, __builtin_return_address(0)); }
 // 批量：一次抢锁解析多段（顶点流 / 存储缓冲），成功写 1、失败写 0。
-static void resolve_multi_chunk(int n, const uint64_t *guest, const uint64_t *len, nvn_gpu_buf *buf, uint64_t *off, unsigned char *ok, const void *ra, int ro) {
+static void resolve_multi_chunk(int n, const uint64_t *guest, const uint64_t *len, nvn_gpu_buf *buf, uint64_t *off, unsigned char *ok) {
     uint64_t addr[16];
     for (int i = 0; i < n; i++) addr[i] = buf_address(guest[i], len[i]);
     const uint8_t *mem[16]; uint64_t size[16];
@@ -1342,27 +1188,24 @@ static void resolve_multi_chunk(int n, const uint64_t *guest, const uint64_t *le
     const uint64_t w0 = (g_res_tm && n) ? res_now() : 0;
     pthread_mutex_lock(&g_bmu);
     if (w0) rp_perf_add(RP_PERF_RES_LW_NS, res_now() - w0);
-    g_res_ra = ra;
     for (int i = 0; i < n; i++) {
         if (!mem[i]) { if (len[i]) g_exact_unknown = 1; continue; }
-        const struct mirror *m = resolve_locked(addr[i], len[i], mem[i], size[i], ro, &buf[i], &off[i]);
+        const struct mirror *m = resolve_locked(addr[i], len[i], mem[i], size[i]);
         if (!m) continue;
-        ok[i] = 1;
+        buf[i] = m->buf; off[i] = addr[i] - (uint64_t)(uintptr_t)mem[i]; ok[i] = 1;
     }
     pthread_mutex_unlock(&g_bmu);
 }
-static int resolve_multi(int n, const uint64_t *addr, const uint64_t *len, nvn_gpu_buf *buf, uint64_t *off, unsigned char *ok, int ro, const void *ra) {
+int rp_buf_resolve_multi(int n, const uint64_t *addr, const uint64_t *len, nvn_gpu_buf *buf, uint64_t *off, unsigned char *ok) {
     // Storage bindings can exceed the 16 vertex streams. Resolve every item;
     // the fixed scratch arrays bound each lock acquisition, not the request.
     while (n > 0) {
         int count = n < 16 ? n : 16;
-        resolve_multi_chunk(count, addr, len, buf, off, ok, ra, ro);
+        resolve_multi_chunk(count, addr, len, buf, off, ok);
         n -= count; addr += count; len += count; buf += count; off += count; ok += count;
     }
     return 1;
 }
-int rp_buf_resolve_multi(int n, const uint64_t *addr, const uint64_t *len, nvn_gpu_buf *buf, uint64_t *off, unsigned char *ok) { return resolve_multi(n, addr, len, buf, off, ok, 0, __builtin_return_address(0)); }
-int rp_buf_resolve_multi_ro(int n, const uint64_t *addr, const uint64_t *len, nvn_gpu_buf *buf, uint64_t *off, unsigned char *ok) { return resolve_multi(n, addr, len, buf, off, ok, 1, __builtin_return_address(0)); }
 
 void rp_buf_pool_gone(const void *mem) {
     uint64_t k = (uint64_t)(uintptr_t)mem;
@@ -1376,7 +1219,6 @@ void rp_buf_pool_gone(const void *mem) {
     struct shadow *s = nvn_hm_del(&g_shadow, &k);
     struct shadow_ic_entry *e = shadow_ic_slot(mem);
     if (e->mem == mem) *e = (struct shadow_ic_entry){0};
-    if (s) rn_forget_shadow(s);
 #ifdef S2A_GPU_LAND_TEST
     extern void rp_test_pool_gone(void);
     rp_test_pool_gone();
@@ -1403,10 +1245,6 @@ void rp_buf_hold_begin(void) {
     alias_reap();
     g_hold = 1; g_hold_tid = pthread_self();
     g_exact_on = exact; g_exact_mode = mode; g_exact_unknown = 0; g_exact_direct = exact && direct;
-    if (g_who_on < 0) g_who_on = nvn_plat_flag("nvk_mirror_cur_who", 0) != 0;
-    // 并行录制（nvk_par_chunks > 1）时各 worker 各有自己的段：暂存片只在分出它的段里有效、改名表是全局的，这次提交整次不改名（rn_why 另拦非缺省上下文）
-    g_rn_on = nvn_plat_flag("nvk_mirror_rename", 0) != 0 && nvn_plat_flag("nvk_par_chunks", 0) <= 1;   // 缺省关（12-11：开着时 main 上 t_nvn_replay 的同提交绘制顺序 C1581E 与镜像 overlap / exact-grown 各档红 20 项——后面的绘制读到改名前的旧字节；根因查清前不开）
-    g_rn_max = (uint64_t)nvn_plat_flag("nvk_mirror_rename_max_kb", 1024) << 10;
     if (exact) {
         g_exact_pool = rp_pool_mirror_epoch(NULL, 0);
         g_exact_mapping = nvn_dirty_mapping_generation();
@@ -1418,7 +1256,6 @@ void rp_buf_hold_begin(void) {
 }
 void rp_buf_hold_end(void) {
     pthread_mutex_lock(&g_bmu);
-    while (g_rn_n) rn_drop(g_rn_n - 1, 1);   // 提交收尾：改名随段作废，镜像那几页置旧
     { const uint64_t f = rp_sub_fence();   // 本次提交的栅栏值上界（已交时 g_fence 已推进，取值偏大只会让证明多等，不会错）
       if ((!g_exact_on || g_exact_unknown) && f > g_exact_gap_fence) g_exact_gap_fence = f;   // 这次提交区间记不全
       if (g_exact_on) { g_exact_last_pool = g_exact_pool; g_exact_last_mapping = g_exact_mapping; }
@@ -1457,7 +1294,6 @@ void rp_buf_reset(void) {
     }
     memset(g_shadow_ic, 0, sizeof g_shadow_ic);
     for (uint32_t i = 0; i < g_shadow.cap; i++) { struct shadow *s = nvn_hm_val_at(&g_shadow, i); if (s) shadow_free(s, 0); }
-    g_rn_n = 0;
     limbo_drain(g_limbo); g_limbo = NULL; g_hold = 0; g_exact_on = 0;   // 收尾：没配上 end 的窗口里延后的缓冲也放掉
     if (g_null_storage) nvn_gpu_buf_release(g_null_storage, NULL, NULL);
     g_null_storage = NULL;
