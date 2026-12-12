@@ -84,6 +84,7 @@ static class Metal {
     static void KeepSrc(string target, byte[] lib, byte[] src) {}
     // 缓存仓条目取库（Build.cs Metal.LibOf：lib 字节或指向产物的 ref）：本测的假仓只有 lib；库名 → 仓键（发布后换引用用）只记不读
     static byte[] LibOf(Dictionary<string, byte[]> e) => e != null && e.TryGetValue("lib", out var l) ? l : null;
+    static Dictionary<string, byte[]> GetLib(string key) => Store.Get(key);   // 引用键（Build.cs RefKey）本测不出现
     public static readonly ConcurrentDictionary<string, string> IosKeys = new();
     // 手机编译路数（MetalBackend.cs PhoneLanes）：本测走桌面路径，FixedLanes 恒 false，编译服务被杀的重试分支不进
     static readonly bool FixedLanes = false;

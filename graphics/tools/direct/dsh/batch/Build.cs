@@ -1629,7 +1629,7 @@ static partial class Metal
     /// 条目里的源码（"src"）照 KeepSrc 存件；老条目没有源码的不补、不猜：管线段按「库段字节没有对应源码」点名</summary>
     public static byte[] Cached(string target, string key)
     {
-        var e = key != null && key.StartsWith("mtl/" + target + "/", StringComparison.Ordinal) ? Store.Get(key) : null;
+        var e = key != null && key.StartsWith("mtl/" + target + "/", StringComparison.Ordinal) ? GetLib(key) : null;
         var lib = LibOf(e); if (lib == null) return null;
         St.AddOrUpdate(target + " reused", 1, (_, v) => v + 1); KeepSrc(target, lib, e.GetValueOrDefault("src")); return lib;
     }
@@ -1640,6 +1640,8 @@ static partial class Metal
     //   核 sha256：分片被删 / 半截 / 被覆盖（上次打包写到一半失败、或之后换成了别的库）一律当没命中、照常重编（不猜）。
     //   产物库目录写最终位置：出库写在 <输出>.stage.<进程号>/b-<链>，direct_lib 收尾换进 <输出>/b-<链>，引用按换进之后的位置记。
     //   手机出包（SrcDir 设了：条目里还要带源码给管线段存件）不换
+    //   引用不写在原键上，写在「ref/」+原键、再删原键那条：缓存仓按键寻址、各版本共用（玩家回装旧版启动器同一份仓），
+    //   旧版按原键取到引用条目没有 "lib" 就 KeyNotFoundException 整单出库失败（12-11 同机 0.7.4 出包实测）；放在别的键上，旧版只是没命中、照常重编
     /// <summary>iOS 库名（不带 .metallib）→ 这次编 / 命中的缓存仓键</summary>
     internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> IosKeys = new(StringComparer.Ordinal);
     /// <summary>发布的产物库目录（最终位置）；null = 不换引用</summary>
@@ -1647,6 +1649,10 @@ static partial class Metal
     /// <summary>单测负对照：false = 取引用时不核 sha256（应能读到坏字节）</summary>
     internal static bool RefCheck = Environment.GetEnvironmentVariable("S2A_LIBREF_NOCHECK") != "1";
     internal static string FinalDir(string dir) => System.Text.RegularExpressions.Regex.Replace(dir, @"\.stage\.\d+(?=[/\\]|$)", "");
+    internal static string RefKey(string key) => "ref/" + key;
+    /// <summary>按库键取条目：原键（库字节）没有再看引用键</summary>
+    static Dictionary<string, byte[]> GetLib(string key) => Store.Get(key) ?? Store.Get(RefKey(key));
+    internal static bool LibExists(string key) => Store.Exists(key) || Store.Exists(RefKey(key));
     static byte[] LibOf(Dictionary<string, byte[]> e)
     {
         if (e == null) return null;
@@ -1672,7 +1678,8 @@ static partial class Metal
     {
         if (RefDir == null || SrcDir != null || !name.EndsWith(".metallib", StringComparison.Ordinal)) return;
         if (!IosKeys.TryGetValue(name[..^".metallib".Length], out var key)) return;
-        Store.Put(key, new Dictionary<string, byte[]> { ["ref"] = Encoding.UTF8.GetBytes($"{RefDir}\t{shard}\t{off}\t{len}\t{sha}") });
+        Store.Put(RefKey(key), new Dictionary<string, byte[]> { ["ref"] = Encoding.UTF8.GetBytes($"{RefDir}\t{shard}\t{off}\t{len}\t{sha}") });
+        Store.Delete(key);   // 先写引用再删原条：中间任何时刻按键都取得到
         Interlocked.Increment(ref RefsWritten);
     }
     internal static int RefsWritten;
@@ -1703,10 +1710,10 @@ static partial class Metal
         }
         var fname = Encoding.UTF8.GetBytes(name + ".metal");
         string kSrc = Key(new byte[] { 0 }), kNamed = null;
-        key = kSrc; var hit = Store.Get(kSrc);
-        if (hit == null) { kNamed = Key(Encoding.UTF8.GetBytes("\0" + name + "\0")); key = kNamed; hit = Store.Get(kNamed); }
+        key = kSrc; var hit = GetLib(kSrc);
+        if (hit == null) { kNamed = Key(Encoding.UTF8.GetBytes("\0" + name + "\0")); key = kNamed; hit = GetLib(kNamed); }
         var hitLib = LibOf(hit);
-        if (hitLib == null && hit != null && kNamed == null) { kNamed = Key(Encoding.UTF8.GetBytes("\0" + name + "\0")); key = kNamed; hitLib = LibOf(Store.Get(kNamed)); }   // 源码键的引用坏了：再看带名键
+        if (hitLib == null && hit != null && kNamed == null) { kNamed = Key(Encoding.UTF8.GetBytes("\0" + name + "\0")); key = kNamed; hitLib = LibOf(GetLib(kNamed)); }   // 源码键的引用坏了：再看带名键
         if (hitLib != null) { St.AddOrUpdate(target + " reused", 1, (_, v) => v + 1); if (target == "ios") IosKeys[name] = key; KeepSrc(target, hitLib, src); return hitLib; }
         if (hit != null) key = kSrc;   // 引用失效：当没命中，照常编、按源码键重新入仓   // 命中：键含源码摘要，src 就是这份库的源码
         Gate.Wait(); long bud = TakeBudget(src.Length, batch);
