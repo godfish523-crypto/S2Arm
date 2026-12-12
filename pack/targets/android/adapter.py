@@ -56,9 +56,8 @@ def deliver(c, gid, game, out, program, pack, image=None):
     cat = catalogue(c, gid, game, program, pack)
     files = [('program/' + p.relative_to(program).as_posix(), p) for p in sorted(Path(program).rglob('*')) if p.is_file()]
     manifest = json.loads((Path(pack) / 'manifest.json').read_text(encoding='utf-8'))
-    data = install.s2arm_bytes(gid, cat, files + install.pack_files(pack), source_sha=cat['image_sha256'],
-                               pack_id=manifest['index_sha256'], signer=None)
-    s2arm = install.put_s2arm(Path(out) / install.s2arm_name(c, gid), data)
+    s2arm = install.write_s2arm(Path(out) / install.s2arm_name(c, gid), gid, cat, files + install.pack_files(pack), source_sha=cat['image_sha256'],
+                                pack_id=manifest['index_sha256'], signer=None)
     img = s2arm.with_suffix('.img')
     os.replace(Path(image) if image else Path(pack) / 'game.img', img)
     shutil.rmtree(Path(program).parent, ignore_errors=True)
