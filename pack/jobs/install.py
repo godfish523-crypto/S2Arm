@@ -1624,7 +1624,11 @@ def export_s2arm(c, gid, *, folder=None, sign=True, step=0, total=3):
         # 虚拟 game.img（收资源包时只写了描述）：没有可硬链的文件，玩家要拷的 .img 在这里现拼一份（唯一一次落盘，就是交给玩家的那份）
         game_img = _emit_img(c, game_img, out.with_suffix(".img"))
     linked = link_resource(game_img, out.with_suffix(".img")) if game_img.is_file() else None
-    return dict(gameId=gid, s2armPath=str(out), s2armBytes=len(data), sha256=hashlib.sha256(data).hexdigest(),
+    digest = hashlib.sha256()   # 写好的 .s2arm 逐块读回算摘要（不整份进内存）
+    with open(out, "rb") as f:
+        for blk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(blk)
+    return dict(gameId=gid, s2armPath=str(out), s2armBytes=out.stat().st_size, sha256=digest.hexdigest(),
                 resourcePath=str(linked or game_img) if game_img.is_file() else "", resourceLinked=bool(linked), exported=True,
                 signedWith=signed_with or dict(mode="none", name="", team=None))   # 完成页：「已用 Apple ID {name} 签好」/「未签名，导入后由手机签」
 
