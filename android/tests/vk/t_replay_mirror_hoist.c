@@ -30,8 +30,6 @@ int rp_test_readset_grow_fail(void) {
     return fail_readset_growth;
 }
 static void (*prepare_write)(void *, size_t);
-static uint64_t pf_acc[RP_PERF_N];   // 分时计数取走即清：累加起来按项读
-static uint64_t pf_take(int i) { uint64_t t[RP_PERF_N]; rp_perf_take(t); for (int k = 0; k < RP_PERF_N; k++) pf_acc[k] += t[k]; return pf_acc[i]; }
 
 #define REQUIRE(expr) do { if (!(expr)) { \
     fprintf(stderr, "mirror fixture line %d: %s (%d %s)\n", __LINE__, #expr, test_err.rc.code, test_err.why); \
