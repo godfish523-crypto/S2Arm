@@ -374,7 +374,7 @@ void main() {{
                 src = src.replace(anchor, off_thread_helper + anchor)
             mutant.write_text(src)
             result = run('live-mutant-' + name, mutant, args=(mode,))
-            assert result.returncode == 1 and expected in result.stderr, (name, result.stdout, result.stderr)
+            assert result.returncode == 1 and expected in result.stderr, (name, f'returncode={result.returncode}（负数 = 被信号杀）', result.stdout, result.stderr)
             print(f'{name}: expected assertion failure: {expected}', flush=True)
         print(f'PASS: {len(mutants)} live compile negative controls')
         return 0
@@ -408,7 +408,7 @@ void main() {{
                     assert baseline.returncode == 0, (name, baseline.stdout, baseline.stderr)
                     env['S2A_COMPUTE_WARM'] = '0'
                 result = run('cs-warm-' + name, path, args=(mode,), env=env)
-                assert result.returncode != 0 and expected in result.stderr, (name, result.stdout, result.stderr)
+                assert result.returncode != 0 and expected in result.stderr, (name, f'returncode={result.returncode}（负数 = 被信号杀）', result.stdout, result.stderr)
                 print(f'{name}: expected assertion failure: {expected}', flush=True)
         print(f'PASS: {len(mutants)} compute warm negative controls')
         return 0
@@ -476,7 +476,7 @@ void main() {{
             path = out / ('gs-libpack-mutant-' + name + '.c')
             path.write_text(mutant)
             result = run('gs-libpack-' + name, path, args=('--gs-libpack',))
-            assert result.returncode != 0 and expected in result.stderr, (name, result.stdout, result.stderr)
+            assert result.returncode != 0 and expected in result.stderr, (name, f'returncode={result.returncode}（负数 = 被信号杀）', result.stdout, result.stderr)
             print(f'{name}: expected assertion failure: {expected}', flush=True)
         guard = 'if (!e->prog.lib_sourced || e->numeric_checked) return 1;'
         assert code.count(guard) == 1
@@ -487,7 +487,7 @@ void main() {{
         expected = {f'FAIL: {path_kind} sampled numeric admission format {fmt}'
                     for path_kind in ('cold', 'warm') for fmt in (39, 40)}
         assert result.returncode == 1 and len(failures) == 4 and {
-            line.split(',')[0] for line in failures} == expected, (result.stdout, result.stderr)
+            line.split(',')[0] for line in failures} == expected, (f'returncode={result.returncode}（负数 = 被信号杀）', result.stdout, result.stderr)
         print('PASS: 7 libpack graphics negative controls, including cold and warm integer admission')
         return 0
 
@@ -596,7 +596,7 @@ void main() {{
             path = out / ('lp-gate-mutant-' + name + '.c')
             path.write_text(code.replace(old, new))
             result = run('lp-gate-' + name, path, args=('--lp-gate',))
-            assert result.returncode != 0 and expected in result.stderr, (name, result.stdout, result.stderr)
+            assert result.returncode != 0 and expected in result.stderr, (name, f'returncode={result.returncode}（负数 = 被信号杀）', result.stdout, result.stderr)
             print(f'{name}: expected assertion failure: {expected}', flush=True)
         print(f'PASS: {len(cases)} libpack state gate negative controls')
         return 0
@@ -623,7 +623,7 @@ void main() {{
             path = out / ('cs-libpack-mutant-' + name + '.c')
             path.write_text(code.replace(old, new))
             result = run('cs-libpack-' + name, path, args=('--cs-libpack',))
-            assert result.returncode != 0 and expected in result.stderr, (name, result.stdout, result.stderr)
+            assert result.returncode != 0 and expected in result.stderr, (name, f'returncode={result.returncode}（负数 = 被信号杀）', result.stdout, result.stderr)
             print(f'{name}: expected assertion failure: {expected}', flush=True)
         # 正控：把 why 文本清空（模拟改了报错文案 / 文案消失）备忘仍归对类——分类读的是码，不是文本
         text_gone = code.replace('pc->translator_closure, pf.max_shared, &g, bytes, len, lw, sizeof lw, &lwhy);',
@@ -632,7 +632,7 @@ void main() {{
         path = out / 'cs-libpack-text-gone.c'
         path.write_text(text_gone)
         result = run('cs-libpack-text-gone', path, args=('--cs-libpack',))
-        assert result.returncode == 0 and ' 0 failures' in result.stdout, ('text-independence control', result.stdout, result.stderr)
+        assert result.returncode == 0 and ' 0 failures' in result.stdout, ('text-independence control', f'returncode={result.returncode}（负数 = 被信号杀）', result.stdout, result.stderr)
         print('text-gone: PASS with the why text blanked (classification is by code)', flush=True)
         print('PASS: 9 libpack CS negative controls + 1 text-independence control')
         return 0
@@ -685,7 +685,7 @@ void main() {{
                 files = [fixture, *libs]
             host_link.run(base + [str(p) for p in files] + [strip, '-lm', '-o', str(exe)], check=True, timeout=120)
             result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
-            assert result.returncode != 0 and expected in result.stderr, (name, result.stdout, result.stderr)
+            assert result.returncode != 0 and expected in result.stderr, (name, f'returncode={result.returncode}（负数 = 被信号杀）', result.stdout, result.stderr)
             print(f'{name}: expected assertion failure: {expected}', flush=True)
         print(f'PASS: {len(cases)} graphics image negative controls')
         return 0
@@ -703,7 +703,7 @@ void main() {{
             path = out / ('cs-ubo-sampler-mutant-' + name + '.c')
             path.write_text(code.replace(guard, new))
             result = run('cs-ubo-sampler-' + name, path)
-            assert result.returncode != 0 and expected in result.stderr, (name, result.stdout, result.stderr)
+            assert result.returncode != 0 and expected in result.stderr, (name, f'returncode={result.returncode}（负数 = 被信号杀）', result.stdout, result.stderr)
             print(f'{name}: expected assertion failure: {expected}', flush=True)
         print('PASS: 2 compute UBO constant sampler negative controls')
         return 0
@@ -778,7 +778,7 @@ void main() {{
                 host_link.run(base + [str(p) for p in [fixture, *libs]] + [strip, '-lm', '-o', str(exe)], check=True, timeout=60)
                 result = subprocess.run([str(exe), gfx_result], capture_output=True, text=True, timeout=30)
                 expected = 'reflected TBUF prevents dependency identity reuse'
-            assert result.returncode == 1 and expected in result.stderr, (name, result.stdout, result.stderr)
+            assert result.returncode == 1 and expected in result.stderr, (name, f'returncode={result.returncode}（负数 = 被信号杀）', result.stdout, result.stderr)
             print('NEGATIVE CONTROL PASS: TBUF cache ' + name + ' guard -> ' + expected, flush=True)
         return 0
 
@@ -953,7 +953,7 @@ void main() {{
             path = out/(name+'.c')
             path.write_text(text.replace(before, after), encoding='utf-8')
             result = run(name, path, args=(more[0] if more else ()))
-            assert result.returncode != 0 and expected in result.stderr, (name, result.stdout, result.stderr)
+            assert result.returncode != 0 and expected in result.stderr, (name, f'returncode={result.returncode}（负数 = 被信号杀）', result.stdout, result.stderr)
             print(f'{name}: expected assertion failure: {expected}', flush=True)
         print(f'PASS: {len(changes)} negative controls')
         return 0
@@ -1013,7 +1013,7 @@ void main() {{
             shader.write_text(code.replace(before, after) if where == 'source' else code, encoding='utf-8')
             result = run('fact-wide-' + name, shader, args=(more[0] if more else ()))
             expected = (expected,) if isinstance(expected, str) else expected
-            assert result.returncode != 0 and all(e in result.stderr for e in expected), (name, result.stdout, result.stderr)
+            assert result.returncode != 0 and all(e in result.stderr for e in expected), (name, f'returncode={result.returncode}（负数 = 被信号杀）', result.stdout, result.stderr)
             print(f'{name}: expected assertion failure: {" / ".join(expected)}', flush=True)
         print(f'PASS: {len(changes)} negative controls')
         return 0
