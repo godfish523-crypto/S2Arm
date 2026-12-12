@@ -499,16 +499,18 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                 { char pb[1024]; if (rp_pipe_fail_summary(pb, sizeof pb)) nvn_plat_log(NVN_PLAT_LOG_INFO, "present", pb); }   // 图形管线失败分类：有新失败 / 新挡下的窗口才打
                 t_status = now;
             }
+            // 「分时（目标帧率）」（目标 / 实际帧率、达标比例）不随 nvk_diag：真机对照与诊断卡都按这一行读帧率，缺省包里必须有。
+            //   每帧一次记账（时钟已取），每 5 秒一行，自己计时，与下面的诊断窗口无关。
+            fseg_frame(&g_fseg, now, atomic_load_explicit(&g_tgt_itv, memory_order_relaxed), atomic_load_explicit(&g_tgt_set_ns, memory_order_relaxed));
+            { static uint64_t t_fseg; if (!t_fseg) t_fseg = now; if (now - t_fseg >= 5000000000ull) { fseg_emit(&g_fseg, now, fseg_out); t_fseg = now; } }
             if (perf_diag) {
                 if (!t_last) t_last = now;
                 const uint64_t cpu = tc_thread_cpu_ns(); if (cpu) rp_present_tc_note(now, cpu);
                 rp_perf_add(rp_sub_tid() == (long)(uintptr_t)pthread_self() ? RP_PERF_SUB_TID_SAME : RP_PERF_SUB_TID_OTHER, 1);
-                fseg_frame(&g_fseg, now, atomic_load_explicit(&g_tgt_itv, memory_order_relaxed), atomic_load_explicit(&g_tgt_set_ns, memory_order_relaxed));
             } else {
                 if (t_last) {
                     uint64_t discard[RP_PERF_N], tc[4];
                     rp_perf_take(discard); rp_present_tc_take(tc);
-                    memset(&g_fseg, 0, sizeof g_fseg);
                     t_last = 0;
                 }
                 n_last = g_n_shown + 1;
@@ -749,7 +751,6 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                     snprintf(b, sizeof b, "分时（线程内备忘，每帧）：池查找 备忘命中 %.0f 次 / 共 %.0f 次", (double)(ph - ph0) / f, (double)(pl - pl0) / f);
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b);
                     ph0 = ph; pl0 = pl; }
-                fseg_emit(&g_fseg, now, fseg_out);   // 本窗口按游戏申请的交换间隔分段：每段一行（目标 / 实际帧率、达标比例、慢帧），然后开下一窗口
                 t_last = now; n_last = g_n_shown + 1; d_last = nd;
             }
         }
