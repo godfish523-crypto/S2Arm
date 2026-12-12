@@ -102,6 +102,7 @@ static uint32_t pd_get(VkCommandBuffer cb) { const int i = pd_slot(cb); return i
 //   D24 回读、解排、冷路径守卫）不经回放核心，照记、由 pd 兜底。nvn_gpu_dispatch 调 vkCmdDispatch* 期间置位，包装（dq_pd_kind）见到就不记。
 static _Thread_local int g_pd_replay_dispatch;
 static void pd_clear(VkCommandBuffer cb) { const int i = pd_slot(cb); if (i >= 0) atomic_store_explicit(&g_pd[i].pending, 0u, memory_order_release); }
+
 #include "nvn_vk_dq.inc"   // 两级回放：从这里往下 vkCmd* 等名字走它的包装（调试开关 nvk_dq，缺省开）
 // 宿主后端夹具可能不链回放布局；缺来源时能力关闭并明确报原因。
 // 弱链接[androiddraw]：nvn_deswizzle_geom
@@ -2513,8 +2514,9 @@ static void report_timestamp_open(void) {
         mono |= domains[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
     }
     if (!device || !mono) return;
-    g.report_calibrate = (PFN_vkGetCalibratedTimestampsKHR)vkGetDeviceProcAddr(d->device,
-        khr ? "vkGetCalibratedTimestampsKHR" : "vkGetCalibratedTimestampsEXT");
+    // 只取已启用的那个扩展（1 = KHR、2 = EXT）；没进核心（core_since 0）
+    g.report_calibrate = (PFN_vkGetCalibratedTimestampsKHR)s2a_vk_dev_entry(d->device, s2a_vk_effective_api(d->properties.apiVersion), 0, NULL,
+        d->calibrated_timestamps == 1 || d->calibrated_timestamps == 2, khr ? "vkGetCalibratedTimestampsKHR" : "vkGetCalibratedTimestampsEXT");
     uint64_t t[2], deviation;
     if (!report_calibration(t, &deviation)) { g.report_calibrate = NULL; return; }
     g.report_bits = bits;
@@ -3842,10 +3844,12 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     g.dev = dev;
     g.imageless_fb = dev->imageless_framebuffer_enabled && nvn_plat_flag("nvk_imageless_fb", 1);
     if (s2a_vk_effective_api(dev->properties.apiVersion) >= VK_API_VERSION_1_1)
-        g.image_requirements2 = (PFN_vkGetImageMemoryRequirements2)vkGetDeviceProcAddr(dev->device, "vkGetImageMemoryRequirements2");
+        g.image_requirements2 = (PFN_vkGetImageMemoryRequirements2)s2a_vk_dev_entry(dev->device, s2a_vk_effective_api(dev->properties.apiVersion),
+            VK_API_VERSION_1_1, "vkGetImageMemoryRequirements2", 0, NULL);
     if (s2a_vk_effective_api(dev->properties.apiVersion) >= VK_API_VERSION_1_1 &&
         nvn_plat_flag("nvk_bufsub", 1))
-        g.bufsub_requirements2 = (PFN_vkGetBufferMemoryRequirements2)vkGetDeviceProcAddr(dev->device, "vkGetBufferMemoryRequirements2");
+        g.bufsub_requirements2 = (PFN_vkGetBufferMemoryRequirements2)s2a_vk_dev_entry(dev->device, s2a_vk_effective_api(dev->properties.apiVersion),
+            VK_API_VERSION_1_1, "vkGetBufferMemoryRequirements2", 0, NULL);
     g.dedicated_rt_alloc = g.image_requirements2 && nvn_plat_flag("nvk_dedicated_rt_alloc", 1) == 1;
     // 管线模板和实际通道的依赖必须兼容。属性变更从下一次打开后端起生效。
     g.rp_dep_narrow = nvn_plat_flag("nvk_rp_dep_narrow", 1) != 0;
@@ -3895,6 +3899,9 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     }
     g.d = dev->device;
     vk_dq_init(g.d);
+    // IndirectCount：用设备层按申请版本选好的入口（申请 1.1 → 已启用的 KHR 名；没启用 = NULL，能力关），不按 core 名另取
+    r_vkCmdDrawIndirectCount = (PFN_vkCmdDrawIndirectCount)g.dev->draw_indirect_count;
+    r_vkCmdDrawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)g.dev->draw_indexed_indirect_count;
     g.phys = dev->physical;
     g.dirty_on = nvn_plat_flag("nvk_land_bitmap", 1) != 0;
     g.subgroup_stages = 0;
