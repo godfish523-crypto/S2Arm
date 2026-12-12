@@ -44,6 +44,9 @@
 #include "nvn_refl.h"
 #include "../../../graphics/nvn/gfx/tex/nvn_deswizzle.h"
 #include "backend_vulkan_deswizzle_spv.h"
+#include "nvn_vk_gs_claim.h"   // GS 单次写认领（Adreno 840 对同一 primitive 跑多次几何着色器；nvk_gs_claim）
+// 认领缓冲的组 / 绑定号：set 0 上靠后的一位，程序自己的绑定从 ReservedConstantBuffers(1) 起、到不了 63。
+#define NVK_GS_CLAIM_BINDING 63u
 #include "backend_vulkan_bc1_astc_spv.h"
 #include "nvn_unimpl.h"
 #include "nvn_vk_report_ts.h"
@@ -318,6 +321,7 @@ struct nvn_gpu_shader_s {
     const char *missing_vertex_feature;   // #1072：顶点阶段写存储 / 写裁剪、剔除距离要的特性设备没启用（特性名）；NULL = 不缺
     nvn_gpu_stage stage;
     uint8_t precompiled;
+    uint8_t gs_claim;            // 1 = 交给驱动的几何模块已加"每 primitive 只让一次跑内存写"（nvn_vk_gs_claim；Adreno 840 GS 多次跑）
     uint8_t xfb;                 // 模块声明了 OpExecutionMode Xfb（变换反馈输出）：只有这样的顶点前末阶段才能在捕获开着时画（xfb_resume）
     struct s2a_write_bound *write_bounds;  // immutable, indexed by the shader layout entry
     VkShaderModule dirty_module;
@@ -360,6 +364,7 @@ struct nvn_gpu_pipe_s {
     nvn_gpu_pipe_desc key;
     uint32_t actual_samples; // 主机实际管线样本数；key 保留请求以匹配预热与查找。
     uint8_t first_instance_zero; // 活跃顶点流用了非 1 的 Vulkan 实例除数，且设备只支持 firstInstance=0
+    uint8_t gs_claim;           // 1 = 几何模块带认领（nvk_gs_claim）：set 0 binding NVK_GS_CLAIM_BINDING 每笔绘制绑认领缓冲
     uint8_t prebuilt_for_draw;  // 发布后不变，跨多次绘制保留来源
     uint8_t warm;          // 1 = 这份对象是预热带 / 预热线程建的，真实 draw 第一次命中时计数（见 nvn_gpu_pipe_get）
     uint64_t warm_tag;     // 管线预热清单的标签（槽号 + 槽代号，见 nvn_vk_pipe_warm.h）；0 = 没设过。原子读写，随对象销毁
@@ -532,6 +537,13 @@ struct nvn_gpu_cmd_s {
     int late_depth_load;
     struct vk_segment segment; // reserve before recording: commit cannot lose done to allocation failure
     struct vk_land_slot *land_slot;
+    // GS 认领缓冲（nvk_gs_claim）：本段第一笔带认领的绘制时建（HOST_VISIBLE|HOST_COHERENT、STORAGE），整段一次清零，
+    //   之后每笔绘制往后占一段（每 primitive 一个字，64 字节对齐）。段结束随 c 销毁。
+    VkBuffer gs_claim_buf;
+    VkDeviceMemory gs_claim_mem;
+    void *gs_claim_map;
+    uint32_t gs_claim_cap_words, gs_claim_used_words;
+    VkDeviceSize gs_claim_off_bytes, gs_claim_len_bytes;
     VkDeviceSize land_bytes, land_invalidate_bytes;
     uint64_t diag_land_bytes[DIAG_LAND_BUCKETS];
     struct nvn_gpu_dirty_submit *dirty;
@@ -2898,6 +2910,9 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     }
     clr_cmd_free(c);   // 先解除旧命令的管线依赖，再把命令池交给另一线程复用
     dtx_cmd_free(c);
+    if (c->gs_claim_map) vkUnmapMemory(g.d, c->gs_claim_mem);
+    if (c->gs_claim_buf) vkDestroyBuffer(g.d, c->gs_claim_buf, NULL);
+    if (c->gs_claim_mem) vkFreeMemory(g.d, c->gs_claim_mem, NULL);
     seg_give_cmd(c);
     free(c->refs);
     free(c->refseen);
@@ -6232,6 +6247,32 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
                 ci.pCode = xb_code; ci.codeSize = (size_t)xb_words * 4;
             }
         }
+        // GS 单次写认领（nvn_vk_gs_claim.h，移植自 BananaNative/nxnative 的 vka_spv_gs_claim，MIT）：
+        //   Adreno 840 对同一 primitive 会把几何着色器跑多次、每次跑整段函数体，内存写也跟着重复（一款 Switch 2 游戏的地形
+        //   剔除 GS 因此把三角形重复加进间接记录、下标写穿到下一个 chunk）。给写内存的几何模块加"先认领、只有一次写"。
+        //   离线库与现编都走这里，已出的包不用重出；认领缓冲由回放在 set 0 binding NVK_GS_CLAIM_BINDING 每笔绘制绑定。
+        //   nvk_gs_claim=0 可关（只作定因对照）。
+        if (s->stage == NVN_GPU_SH_GS && nvn_plat_flag("nvk_gs_claim", 1) && ci.codeSize / 4 <= UINT32_MAX) {
+            uint32_t *gc_code = NULL; size_t gc_words = 0; char gc_why[160] = {0};
+            int gc_n = nvn_vk_gs_claim(ci.pCode, (size_t)(ci.codeSize / 4), NVK_GS_CLAIM_BINDING, &gc_code, &gc_words, gc_why, sizeof gc_why);
+            if (gc_n > 0 && gc_code) {
+                free(array_code);
+                array_code = gc_code;
+                ci.pCode = gc_code; ci.codeSize = gc_words * 4;
+                sh->gs_claim = 1;
+                static unsigned gc_logs;
+                if (__atomic_fetch_add(&gc_logs, 1, __ATOMIC_RELAXED) < 16) {
+                    char line[160]; snprintf(line, sizeof line, "gs-claim writes=%d words=%zu", gc_n, gc_words);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+                }
+            } else if (gc_n < 0) {
+                static unsigned gc_said;
+                if (!__atomic_fetch_add(&gc_said, 1, __ATOMIC_RELAXED)) {
+                    char line[320]; snprintf(line, sizeof line, "【红】GS 写认领改写失败（%.200s）：原样交驱动，Adreno 上这类写会重复", gc_why);
+                    nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
+                }
+            }
+        }
         if (g.cold_enabled && !s->precompiled && s->stage == NVN_GPU_SH_FS) {
             s2a_sha256 hash;
             s2a_sha256_init(&hash);
@@ -7051,9 +7092,15 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         }
     }
     if (maxset >= 4) return fail(err, NVN_GPU_E_LAYOUT, "契约：set %u 超过四 set 上限", maxset);
+    // GS 认领：几何模块写了内存（sh->gs_claim）时，set 0 上加一条只给几何阶段的存储缓冲绑定，回放每笔绘制往里绑认领段。
+    const int gs_claim = d->st[NVN_GPU_SH_GS].sh && d->st[NVN_GPU_SH_GS].sh->gs_claim;
+    if (gs_claim && nm < 64)
+        m[nm++] = (struct merged){0, (uint16_t)NVK_GS_CLAIM_BINDING, NVN_GPU_RES_SSBO, 1, 1u << NVN_GPU_SH_GS, -1};
+    else if (gs_claim) return fail(err, NVN_GPU_E_UNSUPPORTED, "契约：描述符项超过 64（含 GS 认领字）");
 
     struct nvn_gpu_pipe_s *p = calloc(1, sizeof *p);
     if (!p) return fail(err, NVN_GPU_E_OOM, "管线结构分配失败");
+    p->gs_claim = (uint8_t)gs_claim;
     p->nset = nm ? maxset + 1 : 0;
     // 动态 UBO 偏移（#1233）：备忘开着（nvk_desc_memo，缺省开）时，这条管线布局里的 UBO 个数不超过设备的动态 UBO 上限
     // （maxDescriptorSetUniformBuffersDynamic，按整条管线布局计；也不超过 32）就全部做成动态——
@@ -9658,6 +9705,26 @@ static int write_binds(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, 
         }
         if (live) nw++;
     }
+    // GS 认领绑定（set 0）：只写几何阶段这一趟；内容随绘制变（每笔认领段不同），所以描述符组的备忘键里自然不同、
+    //   每次绘制各取一组（dirty 里 set 0 由 bind_descriptor_groups 强制置位）。
+    if (st == NVN_GPU_SH_GS && p->gs_claim && (dirty & 1u)) {
+        VkWriteDescriptorSet *w = &wr[nw];
+        memset(w, 0, sizeof *w);
+        w->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w->dstSet = sets[0];
+        w->dstBinding = NVK_GS_CLAIM_BINDING;
+        w->dstArrayElement = 0;
+        w->descriptorCount = 1;
+        w->descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        VkDescriptorBufferInfo *bf = &bi[nw];
+        memset(bf, 0, sizeof *bf);
+        bf->buffer = c->gs_claim_buf;
+        bf->offset = c->gs_claim_off_bytes;
+        bf->range = c->gs_claim_len_bytes ? c->gs_claim_len_bytes : 4;
+        w->pBufferInfo = bf;
+        sig[0] += dset_sig_mix(NVK_GS_CLAIM_BINDING, (uint32_t)(c->gs_claim_off_bytes >> 6));
+        nw++;
+    }
     return nw;
 }
 
@@ -9879,6 +9946,7 @@ static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_
     uint32_t pool_mask = 0; struct pool_set_info pinfo[4] = {0};   // 各池绑定（绑定号, 快照序号）的混合和，进备忘 / 回收的键
     if (c->pool_active && !pool_set_mask(c, p, compute, &pool_mask, pinfo)) return 0;
     uint32_t dirty = c->desc_dirty & ((1u << p->nset) - 1u);
+    if (p->gs_claim) dirty |= 1u;   // 认领段每笔绘制都不同：set 0 每笔重写（组内容键含认领缓冲，备忘不会错配）
     // 哪一组都没变、布局和绑定点也没换：命令缓冲里绑着的就是这几组，不用重写也不用重绑。
     // 纹素缓冲的格式核对随管线变（见 write_binds），有这类绑定的管线不走这条近路。
     struct nvn_gpu_pipe_s *pm = (struct nvn_gpu_pipe_s *)(uintptr_t)p;
@@ -9924,6 +9992,55 @@ static inline int diag_draw_mode(void) {
         if (__builtin_expect(dm == 2, 0)) { call; c->recorded_draws++; } \
     } \
 } while (0)
+
+// GS 认领段（nvk_gs_claim）：本段第一笔带认领的绘制时建缓冲（HOST_VISIBLE|HOST_COHERENT、STORAGE），整段一次清零，
+//   之后每笔绘制往后占一段（64 字节对齐；每 primitive 一个字）。返回 1 = 绑好了；0 = 建不出 / 段用尽（调用方记红一次，绑兜底段）。
+#define GS_CLAIM_MAX_WORDS (1u << 20)   // 4 MiB 一段（整段内所有带认领的绘制共用）
+static int gs_claim_slice(struct nvn_gpu_cmd_s *c, uint64_t need_words) {
+    if (!c->gs_claim_buf) {
+        VkBufferCreateInfo bi;
+        memset(&bi, 0, sizeof bi);
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = (VkDeviceSize)GS_CLAIM_MAX_WORDS * 4;
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(g.d, &bi, NULL, &c->gs_claim_buf) != VK_SUCCESS) { c->gs_claim_buf = VK_NULL_HANDLE; return 0; }
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(g.d, c->gs_claim_buf, &req);
+        const uint32_t type = s2a_vk_memory_type(g.dev, req.memoryTypeBits,
+                                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, NULL);
+        VkMemoryAllocateInfo ai;
+        memset(&ai, 0, sizeof ai);
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = type;
+        if (type == UINT32_MAX || vkAllocateMemory(g.d, &ai, NULL, &c->gs_claim_mem) != VK_SUCCESS ||
+            vkBindBufferMemory(g.d, c->gs_claim_buf, c->gs_claim_mem, 0) != VK_SUCCESS ||
+            vkMapMemory(g.d, c->gs_claim_mem, 0, VK_WHOLE_SIZE, 0, &c->gs_claim_map) != VK_SUCCESS) {
+            if (c->gs_claim_mem) vkFreeMemory(g.d, c->gs_claim_mem, NULL);
+            vkDestroyBuffer(g.d, c->gs_claim_buf, NULL);
+            c->gs_claim_buf = VK_NULL_HANDLE; c->gs_claim_mem = VK_NULL_HANDLE; c->gs_claim_map = NULL;
+            return 0;
+        }
+        memset(c->gs_claim_map, 0, (size_t)GS_CLAIM_MAX_WORDS * 4);   // 整段一次清零；之后只往后占、不再清
+        c->gs_claim_cap_words = GS_CLAIM_MAX_WORDS;
+        c->gs_claim_used_words = 0;
+    }
+    if (need_words == 0) need_words = GS_CLAIM_MAX_WORDS;   // 间接 / 计数在 GPU 上：整段都给，pid 落在段内都算认领过
+    const uint64_t off_w = ((uint64_t)c->gs_claim_used_words + 15) & ~15ull;
+    if (off_w >= c->gs_claim_cap_words) return 0;
+    uint64_t avail = c->gs_claim_cap_words - off_w;
+    if (need_words > avail) {
+        static unsigned short_said;
+        if (!__atomic_fetch_add(&short_said, 1, __ATOMIC_RELAXED))
+            nvn_plat_log(NVN_PLAT_LOG_WARN, "gpu", "GS 认领段用尽：后续绘制的认领只覆盖前 64 个字（写可能重复）");
+        need_words = avail < 64 ? avail : 64;
+    }
+    c->gs_claim_off_bytes = off_w * 4;
+    c->gs_claim_len_bytes = need_words * 4;
+    c->gs_claim_used_words = (uint32_t)(off_w + need_words);
+    return 1;
+}
 
 void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     const int dtm = g_draw_tm; const uint64_t dt0 = dtm ? now_ns() : 0;
@@ -9983,6 +10100,19 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     if (!feedback_prepare(c, 0)) return;
     pass_materialize(c);
     if (!pd_draw_check(c, p)) return;
+    if (p->gs_claim) {   // GS 写认领：给这一笔占一段认领缓冲（直接绘制按 顶点/索引数 × 实例数；间接 / 捕获量画整段给）
+        c->gs_claim_off_bytes = 0; c->gs_claim_len_bytes = 4;
+        uint64_t need = 0;
+        if (!a->ind && !a->cnt && !a->xfb_cnt) {
+            need = (uint64_t)(a->count ? a->count : 0) * (uint64_t)(a->instances ? a->instances : 1);
+            if (need > GS_CLAIM_MAX_WORDS) need = GS_CLAIM_MAX_WORDS;
+        }
+        if (!gs_claim_slice(c, need)) {
+            static unsigned fail_said;
+            if (!__atomic_fetch_add(&fail_said, 1, __ATOMIC_RELAXED))
+                nvn_plat_log(NVN_PLAT_LOG_WARN, "gpu", "GS 认领缓冲建不出 / 段已满：这一笔起认领失效（写可能重复）");
+        }
+    }
     if (c->tsq && c->ntsp < TS_PASS_MAX) c->tsp[c->ntsp].draws++;
     if (!bind_descriptor_groups(c, p, 0)) return;
     feedback_desc_bound(c);
