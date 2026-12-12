@@ -87,7 +87,7 @@ static int hot_mode(void) {
     const unsigned k = __atomic_load_n(&g_hot_k, __ATOMIC_RELAXED); __atomic_store_n(&g_hot_k, k + 1, __ATOMIC_RELAXED);
     // g_hot_mode 任一线程都可能重读写入：按原子松序读写（arm64 上仍是普通的读写指令），否则是数据竞争（TSan 报 hot_mode）
     int m = __atomic_load_n(&g_hot_mode, __ATOMIC_RELAXED);
-    if (m < 0 || !(k & 4095)) { m = nvn_plat_flag("nvk_hot_cheap", 0) != 0; __atomic_store_n(&g_hot_mode, m, __ATOMIC_RELAXED); }
+    if (m < 0 || !(k & 4095)) { m = nvn_plat_flag("nvk_hot_cheap", 1) != 0; __atomic_store_n(&g_hot_mode, m, __ATOMIC_RELAXED); }
     return m;
 }
 void rp_hot_test_reset(void) { __atomic_store_n(&g_hot_mode, -1, __ATOMIC_RELAXED); }   // 用例：换档后立刻重读
