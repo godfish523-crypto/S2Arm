@@ -2411,10 +2411,14 @@ static uint32_t sample_bits_max(VkSampleCountFlags f) {
     return n;
 }
 
-// 与 Metal 选择一致：只向下寻找，不把不支持的 2x 升成 4x。
+// 先向下找不低于 2x 的支持档；向下只剩 1x 时改向上取最近的支持档（≤16x）。
+//   #3078：Mali-G610 这类格式只报 1x / 4x，请求 2x 原先降到 1x，游戏随后把它当多重采样贴图读（sampler2DMS），
+//   绑定处只能具名拒绝（msaa_sampled_single）→ 时间线进失败终态、画面冻结。升到 4x 后着色器按样本号 0..1 取仍合法，resolve 照常平均。
+//   设备真的只有 1x 时仍返回 1，绑定处照旧具名拒绝。
 static uint32_t msaa_pick(uint32_t want, VkSampleCountFlags available) {
-    for (uint32_t n = want; n; n >>= 1) if (available & n) return n;
-    return 0;
+    for (uint32_t n = want; n > 1; n >>= 1) if (available & n) return n;
+    if (want > 1) for (uint32_t n = want << 1; n <= 16; n <<= 1) if (available & n) return n;
+    return (available & 1) ? 1 : 0;
 }
 
 struct msaa_notice { uint32_t fmt, requested; struct msaa_notice *next; };
@@ -4669,9 +4673,9 @@ nvn_gpu_rc nvn_gpu_arena_alloc(nvn_gpu_cmd ch, uint64_t bytes, uint32_t align, n
     if (align == 0) align = 4;
     if (align & (align - 1)) return fail(err, NVN_GPU_E_ARG, "align 不是 2 的幂：%u", align);
     uint64_t off = (c->arena_used + align - 1) & ~(uint64_t)(align - 1);
-    if (!c->arena || off + bytes > c->arena_cap) {
-        uint64_t cap = bytes + align;
-        if (cap < VK_ARENA_MIN) cap = VK_ARENA_MIN;
+    if (!c->arena || off > c->arena_cap || bytes > c->arena_cap - off) {
+        // 新块从偏移 0 开始，天然满足对齐。多加 align 会让整 256 KiB 的请求跨入 16 MiB 池。
+        const uint64_t cap = bytes < VK_ARENA_MIN ? VK_ARENA_MIN : bytes;
         struct nvn_gpu_buf_s *b = new_staging(c, cap);
         if (!b) return fail(err, NVN_GPU_E_OOM, "arena %llu 字节分配失败", (unsigned long long)cap);
         c->arena = b;
@@ -5136,8 +5140,7 @@ out:
 // 真机（Adreno 8 系，一款 3D 游戏的世界场景，R29 调试包，缺省开关）：每帧池镜像同步约 90 MB，其中约 34 MB 走暂存；主线程每秒约 20.8 万次缺页
 // （96.6% 落在 memmove、93.7% 经 nvn_gpu_buf_write），内核态占该线程 CPU 21%、解析慢路尾约 12 毫秒 / 帧。
 // 切法：一笔超过一个标准块就按 STG_CHUNK 切；当前块还剩 4 KB 以上先用满它。每一块都是标准大小，走回收表（SEGPOOL_STG_BIG_N 个位置）。
-// STG_CHUNK = 标准块 - 4：arena_alloc 要 bytes + align（align 取 4）字节的块，整块用满时恰好等于 VK_ARENA_MIN，新建出来的就是标准块。
-#define STG_CHUNK ((uint64_t)VK_ARENA_MIN - 4u)
+#define STG_CHUNK ((uint64_t)VK_ARENA_MIN)
 static uint64_t arena_room(const struct nvn_gpu_cmd_s *c, uint32_t align) {   // 当前 arena 块在对齐之后还剩多少字节（没有块 = 0）
     if (!c->arena) return 0;
     const uint64_t off = (c->arena_used + align - 1) & ~(uint64_t)(align - 1);
