@@ -190,6 +190,9 @@ class FakeShader:
     def warm(self, out_dir):
         return 0, ""
 
+    def inpack(self, pdir, budget_s):   # 出包内编（12-11）：本单测只核清单，替身直接「让了」、不动 .bg/
+        return 4, "替身：让了", False
+
 
 def main():
     V, FA, FB = "0123456789ABCDEF", "1111222233334444", "AAAABBBBCCCCDDDD"
@@ -235,9 +238,9 @@ def main():
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 sb.build_pipelines(direct, 26, fs, str(w / "log.txt"), w / cap)
-            line = next((l for l in buf.getvalue().splitlines() if "基础管线装完后台编" in l), "")
+            line = next((l for l in buf.getvalue().splitlines() if "基础管线清单" in l), "")
             print("    " + line)
-            ck(f"{label}：装完后台编清单 2/2", "清单 2/2 对" in line and not fs.got, line.split("基础管线装完后台编")[-1][:60])
+            ck(f"{label}：装完后台编清单 2/2", "清单 2/2 对" in line and not fs.got, line.split("基础管线清单")[-1][:60])
             ck(f"{label}：清单两对的片元源码都是整段批库、顶点是拉取库、函数名 = fn_prefix + entry", plan() == want, plan())
             ck(f"{label}：.bg/src 里两份源码 = 批库 / 拉取库的源码字面量",
                (bg / "src" / f"{hb}.metal").is_file() and (bg / "src" / f"{hb}.metal").read_bytes() == BATCH.encode()
@@ -255,10 +258,10 @@ def main():
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             sb.build_pipelines(direct, 26, fs, str(w / "log.txt"), w / "cap3")
-        line = next((l for l in buf.getvalue().splitlines() if "基础管线装完后台编" in l), "")
+        line = next((l for l in buf.getvalue().splitlines() if "基础管线清单" in l), "")
         print("    " + line)
         ck("③ 管线段用重编的库：装完后台编清单 1/1（不再点名没有源码）", "清单 1/1 对" in line and plan() == [(V, FA, "main0_d", f"s{da}_main0", hv, ho)],
-           line.split("基础管线装完后台编")[-1][:60])
+           line.split("基础管线清单")[-1][:60])
     print("🟢 onphone bp src 全通" if not bad else "🔴 有不通的项")
     return bad
 
