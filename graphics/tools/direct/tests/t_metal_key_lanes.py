@@ -8,8 +8,8 @@
 #   ① Windows 常数（峰值 128 / p90 96）、空闲 8 GB、16 核：L = 16、E = 5331 → 同时 1 支（修前 16 支 × 1.75 GB 远超 4 GB 预算）
 #   ② 同上、空闲 24000 MB：B = 12000 → 同时 2 支
 #   ③ 普通小支（0.1 MB，封顶以内）照旧开满 L 路：空闲 8 GB、4 核 → 同时 4 支（行为不变）
-#   每例另核「同时在编 × 估值 ≤ 预算，或只有 1 支」。反证（提交时手跑过，本脚本不内置）：WeightMb 去掉单键估算（一律按 p90）→ ① ② 同时在编到 L 路，判红
-import math, os, subprocess, sys, tempfile
+#   每例另核「同时在编 × 估值 ≤ 预算，或只有 1 支」。负对照（本脚本内置）：把 dsh/batch 拷一份、WeightMb 改回一律按 p90（撤掉单键估算），编出来再跑 ① ②：同时在编回到 L 路（期望按 L 手算），说明判据测得出这次改动
+import atexit, math, os, shutil, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '../../../../translator')); import dsh_batch
 CMD, _ = dsh_batch.get()
@@ -31,14 +31,14 @@ f="$LANES_DIR/run.$$"; : > "$f"; ls "$LANES_DIR" | grep -c '^run\.' >> "$LANES_D
 sleep 0.4; rm -f "$f"; printf air > "$out"; exit 0
 '''
 KEY = 9316805
-def run(avail, jobs, peak, p90, n, size):
+def run(avail, jobs, peak, p90, n, size, cmd=None):
     with tempfile.TemporaryDirectory() as t:
         b = os.path.join(t, 'bin'); os.makedirs(b); x = os.path.join(b, 'xcrun'); open(x, 'w').write(FAKE); os.chmod(x, 0o755)
         ld = os.path.join(t, 'lanes', 'cnt'); os.makedirs(ld); w = os.path.join(t, 'work'); os.makedirs(w)
         env = dict(os.environ, PATH=b + os.pathsep + os.environ['PATH'], LANES_DIR=ld, S2A_METAL_PCH='0', S2A_MEM_AVAIL_MB=str(avail), S2A_JOBS=str(jobs),
                    S2A_DIRECT_METAL_PEAK_MB=str(peak), S2A_DIRECT_METAL_P90_MB=str(p90))
         for k in ('DMSH_UNITY_BATCH_MB', 'S2A_DIRECT_METAL_KEY_MB_PER_MB'): env.pop(k, None)
-        p = subprocess.run([*CMD, '--metal-lanes', w, str(n), str(size)], capture_output=True, text=True, env=env, timeout=300)
+        p = subprocess.run([*(cmd or CMD), '--metal-lanes', w, str(n), str(size)], capture_output=True, text=True, env=env, timeout=300)
         seen = [int(l) for l in open(os.path.join(t, 'lanes', 'seen.txt')).read().split()] if os.path.exists(os.path.join(t, 'lanes', 'seen.txt')) else []
         return p.returncode, (max(seen) if seen else 0), len(seen), p.stdout + p.stderr
 
@@ -55,5 +55,26 @@ for tag, avail, jobs, peak, p90, n, size in [('①', 8192, 16, 128, 96, 6, KEY),
     check(mx == w_, f'{tag} 同时在编 {mx} 支（期望 min(路数 {L}, 预算 {B} ÷ 估值 {E}) = {w_}）')
     check(mx <= 1 or mx * E <= B, f'{tag} 同时在编 × 估值 = {mx * E} MB ≤ 预算 {B} MB（或只有 1 支）')
     if tag != '③': check(f'lanes {L} budget {B} weight {E}' in tail, f'{tag} 工具报的路数 / 预算 / 估值 = {L} / {B} / {E}（{[l for l in tail.splitlines() if l.startswith("lanes ")]}）')
+# 负对照：撤掉单键估算的编法。拷 dsh/batch 到它旁边（工程引用 ../S2A.Dsh.csproj 照样找得到），只改 WeightMb 的返回，
+#   编进临时目录；编 S2A.Dsh 共用的 obj/ 与正常编 dsh_batch 拿同一把锁（translator/dsh_batch.py build）
+print('【负对照开始】', flush=True)
+BATCH = os.path.join(dsh_batch.DSH, 'batch'); neg_src = os.path.join(dsh_batch.DSH, f'.neg_batch_{os.getpid()}'); neg_out = tempfile.mkdtemp(prefix='t_mkl_neg_')
+atexit.register(lambda: (shutil.rmtree(neg_src, True), shutil.rmtree(neg_out, True)))
+shutil.copytree(BATCH, neg_src, ignore=shutil.ignore_patterns('bin', 'obj'))
+bp = os.path.join(neg_src, 'Build.cs'); src = open(bp, encoding='utf-8').read()
+o = '        return Math.Max(peak, (long)Math.Ceiling(bytes / 1048576.0 * per));\n'
+check(src.count(o) == 1, '负对照改写点（WeightMb 单键估算那一行）命中 1 处')
+open(bp, 'w', encoding='utf-8').write(src.replace(o, '        return p90;   // 负对照：撤掉单键估算\n'))
+dn = dsh_batch._dotnet()
+with dsh_batch.xlock.held(os.path.join(dsh_batch.OUT, '.lock')):
+    b = subprocess.run([dn, 'build', os.path.join(neg_src, 'dsh_batch.csproj'), '-c', 'Release', '-o', neg_out, '-nodeReuse:false', '-p:UseSharedCompilation=false', '-v', 'q', '-nologo'],
+                       capture_output=True, text=True, timeout=1200)
+check(b.returncode == 0, f'负对照编得出来（{(b.stdout + b.stderr).strip()[-300:] if b.returncode else "退出 0"}）')
+if b.returncode == 0:
+    for tag, avail, jobs, peak, p90, n, size in [('①', 8192, 16, 128, 96, 6, KEY), ('②', 24000, 16, 128, 96, 6, KEY)]:
+        B, L, E, w_ = want(avail, jobs, peak, p90, size)
+        rc, mx, cnt, tail = run(avail, jobs, peak, p90, n, size, cmd=[dn, os.path.join(neg_out, 'dsh_batch.dll')])
+        check(rc == 0 and mx == min(L, n) and mx != w_, f'负对照 {tag}：撤掉单键估算后同时在编 {mx} 支（期望回到 min(L {L}, 支数 {n}) = {min(L, n)}，不等于改后的 {w_}）')
+print('【负对照结束】', flush=True)
 print(f'{"✗" if fails else "✓"} t_metal_key_lanes：{len(fails)} 处不符')
 sys.exit(1 if fails else 0)
