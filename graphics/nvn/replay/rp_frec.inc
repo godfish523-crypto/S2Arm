@@ -67,7 +67,7 @@ int nvn_frec_on(void) { if (g_frec_on < 0) g_frec_on = nvn_plat_flag("nvk_frec",
 void nvn_frec_submit(const uint64_t *h, int n) { (void)h; (void)n; }   // 提交在回放核入口记（rp_frec_note_submit 带队列对象），前端这一路不用
 
 static int frec_w(FILE *f, const void *p, size_t n) { return fwrite(p, 1, n, f) == n ? 0 : -1; }
-static int frec_sec(FILE *f, uint32_t tag, const void *p, uint64_t n) { return frec_w(f, &tag, 4) | frec_w(f, &n, 8) | (n ? frec_w(f, p, (size_t)n) : 0); }
+static int frec_sec(FILE *f, uint32_t tag, const void *p, uint64_t n) { return frec_w(f, &tag, 4) | frec_w(f, &n, 8) | (n ? (p ? frec_w(f, p, (size_t)n) : -1) : 0); }   // 有长度却没内容 = 这一段写坏（不把空指针交给 fwrite）
 
 // 帧开头的状态：K 那次出图时（持提交锁，帧内提交还没开始）存进内存流
 static void frec_fail(const char *what) { char m[200]; snprintf(m, sizeof m, "帧录：%s 失败（errno %d %s）", what, errno, strerror(errno)); nvn_plat_log(NVN_PLAT_LOG_RED, "frec", m); }

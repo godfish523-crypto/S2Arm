@@ -71,6 +71,7 @@ void rp_perf_add(int id, uint64_t v) { (void)id; (void)v; }
 int rp_hot_own(void) { return 1; }
 int rp_clear_buf_consume(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
 
+void nvn_gpu_caps_get(nvn_gpu_caps *out) { memset(out, 0, sizeof *out); }   // rp_buf.c mirror_make 建镜像失败时读上限报原因（#3009 起该路径可达）
 nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu_buf *out, nvn_gpu_err *err) {
     (void)mem; (void)err;
     struct nvn_gpu_buf_s *b = calloc(1, sizeof *b);
