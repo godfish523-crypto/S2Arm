@@ -178,14 +178,14 @@ public static class PackJobClient
         }
         catch (LibraryProtocolException error)
         {
-            throw new LibraryProtocolException(error.Message + "\n" + Tail(stderr), error);
+            throw new LibraryProtocolException(request.Operation + "：" + error.Message + "\n" + Tail(stderr), error);
         }
         finally { KillOwned(process); }
         var output = new ProbeOutput(process.ExitCode, "", Tail(stderr));
         try { return new(reader.Finish(process.ExitCode), output); }
         catch (LibraryProtocolException error)
         {
-            throw new LibraryProtocolException(error.Message + "\nExit: " + process.ExitCode + "\n" + output.StandardError, error);
+            throw new LibraryProtocolException(request.Operation + "：" + error.Message + "\nExit: " + process.ExitCode + "\n" + output.StandardError, error);
         }
     }
 

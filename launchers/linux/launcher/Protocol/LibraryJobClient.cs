@@ -81,7 +81,7 @@ public static class LibraryJobClient
         try { report = LibraryJobResult.Parse(output.StandardOutput, output.ExitCode, jobId, operation); }
         catch (LibraryProtocolException error)
         {
-            throw new LibraryProtocolException(error.Message + "\nExit: " + output.ExitCode + "\n" + output.StandardError, error);
+            throw new LibraryProtocolException(operation + "：" + error.Message + "\nExit: " + output.ExitCode + "\n" + output.StandardError, error);
         }
         // 3 秒内结束且作业自己报「已取消」= 取消生效：按取消抛给调用方（同 3 秒没结束的强停分支）。作业抢在取消前真跑完（succeeded / failed）才照真实结局返回（社区贡献者补丁 #7）。
         //   原先这里一律正常返回 state=cancelled 的结果，调用方当成「完成」处理（Windows 测试「accepted library cancellation」在任何机器上都红）
