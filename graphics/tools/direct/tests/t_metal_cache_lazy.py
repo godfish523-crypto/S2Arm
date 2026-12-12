@@ -71,7 +71,8 @@ sealed class FakeBackend : IMetalBackend {   // 编译后端（MetalBackend.cs �
 }
 static class Metal {
     public static readonly Dictionary<string, (IMetalBackend B, byte[] Ident)> T = new() {
-        ["mac"] = (new FakeBackend(), Encoding.UTF8.GetBytes("synthetic-compiler")) };
+        ["mac"] = (new FakeBackend(), Encoding.UTF8.GetBytes("synthetic-compiler")), ["ios"] = (new FakeBackend(), Encoding.UTF8.GetBytes("synthetic-compiler")) };
+    public static string SrcDir;   // 手机出包的存件目录（Build.cs Metal.SrcDir）：null = 桌面 / Windows 出包
     static volatile bool DFailed; static string DFailWhy;
     static long CcTicks, StTicks;   // 编译 / 入仓计时（Build.cs Metal.CcTicks / StTicks，分段读数用）：本测不读
     public static string Work;
@@ -125,6 +126,19 @@ static class TestProgram {
         Metal.Output = Encoding.UTF8.GetBytes("synthetic global constructor: 另一名称.metal");
         byte[] other = Compile("另一名称", out var otherKey);
         Check(Metal.CompilerCalls == before + 1 && otherKey == Expected("另一名称") && !other.SequenceEqual(named), "other filename cannot reuse named library");
+        // 缓存仓不再存第二份源码（12-11）：桌面出包（SrcDir = null）入仓只有 lib；手机出包（SrcDir + iOS）才带 src（管线段存件靠它）；
+        //   去掉 src 后命中照旧（只读库，不重编）
+        Store.Entries.Clear(); Metal.Output = new byte[] {1, 2, 3};
+        Compile("plain", out var dk);
+        Check(Store.Entries[dk].Keys.SequenceEqual(new[] {"lib"}), "desktop cold entry stores only lib (no second MSL copy)");
+        int calls = Metal.CompilerCalls;
+        byte[] dh = Compile("plain", out var dk2);
+        Check(dh.SequenceEqual(new byte[] {1, 2, 3}) && dk2 == dk && Metal.CompilerCalls == calls, "hit on a src-less entry returns the library without recompiling");
+        Store.Entries.Clear(); Metal.SrcDir = Metal.Work;
+        CountedHash.Count = 0; Store.Reads.Clear();
+        Metal.Compile("ios", "synthetic MSL", "plain", out var pk);
+        Check(Store.Entries[pk].TryGetValue("src", out var ps) && Encoding.UTF8.GetString(ps) == "synthetic MSL", "phone iOS entry keeps src for the pipeline stage");
+        Metal.SrcDir = null;
         return failures == 0 ? 0 : 1;
     }
 }

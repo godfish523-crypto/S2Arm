@@ -1559,7 +1559,11 @@ static partial class Metal
             }
             key = data.AsSpan().IndexOf(fname) >= 0 ? kNamed : kSrc;
             long s0 = Stopwatch.GetTimestamp();
-            Store.Put(key, new Dictionary<string, byte[]> { ["lib"] = data, ["src"] = src });   // 源码随库入仓：批成员索引按键取库（Cached）时不经 MSL，存件靠它
+            // 源码随库入仓只在用得上时（12-11）：批成员索引按键取库（Cached）时不经 MSL，手机出包的管线段存件（KeepSrc）靠它——只有 SrcDir（手机出包进程）+ iOS 才读。
+            //   桌面 / Windows 出包从不读，原先每条都存一份，同一份 MSL 在缓存仓里存两遍（xl/<键> 的 b.metal 与这里的 src）：一款 9.9 万键的游戏约占仓一半
+            var files = new Dictionary<string, byte[]> { ["lib"] = data };
+            if (SrcDir != null && target == "ios") files["src"] = src;
+            Store.Put(key, files);
             KeepSrc(target, data, src); Interlocked.Add(ref StTicks, Stopwatch.GetTimestamp() - s0);
             St.AddOrUpdate(target + " compiled", 1, (_, v) => v + 1); Times.Add((sw.Elapsed.TotalSeconds, target, src.Length));
             return data;
