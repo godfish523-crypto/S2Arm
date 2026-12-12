@@ -360,6 +360,7 @@ struct nvn_gpu_pipe_s {
     nvn_gpu_pipe_desc key;
     uint32_t actual_samples; // 主机实际管线样本数；key 保留请求以匹配预热与查找。
     uint8_t first_instance_zero; // 活跃顶点流用了非 1 的 Vulkan 实例除数，且设备只支持 firstInstance=0
+    uint8_t has_gs;            // 带几何阶段（#3033：几何 + 遮挡查询组合不安全的设备上，绘制前结束遮挡查询）
     uint8_t prebuilt_for_draw;  // 发布后不变，跨多次绘制保留来源
     uint8_t warm;          // 1 = 这份对象是预热带 / 预热线程建的，真实 draw 第一次命中时计数（见 nvn_gpu_pipe_get）
     uint64_t warm_tag;     // 管线预热清单的标签（槽号 + 槽代号，见 nvn_vk_pipe_warm.h）；0 = 没设过。原子读写，随对象销毁
@@ -526,6 +527,10 @@ struct late_depth_change {
     int replaced;
 };
 
+// 遮挡查询声明槽 q_used 的状态位：1 用过、2 续不下去、4 有一段没读到、8 声明槽那段没读到、16 只声明（OCC_DECLARED_ONLY，见下）；
+//   32 = 强制可见（#3033）：设备的「几何 + 遮挡查询」组合不安全（s2a_vk_device.gs_occlusion_ok = 0），查询进行中遇到带几何阶段的绘制，
+//   先结束查询、本次查询剩下的不再计数，读回至少 1（按可见处理：宁可多画，不让游戏按「看不见」把东西剔掉）
+enum { OCC_FORCED_VISIBLE = 32 };
 struct nvn_gpu_cmd_s {
     struct late_depth_change *late_depth_changes;
     size_t late_depth_count, late_depth_cap;
@@ -2624,10 +2629,9 @@ static void fill_caps(struct nvn_gpu_vk *vk, const nvn_gpu_open_desc *d) {
     g_max_dyn_ubo_dev = g_max_dyn_ubo = l->maxDescriptorSetUniformBuffersDynamic;
 
     VkPhysicalDeviceFeatures f = vk->dev->core_features;   // 已启用记录，不是「设备支持」
-    // debug 强制设备特性不能绕开 GS+遮挡探测门；缺记录或未通过保持未接。
-    const char *gs_probe = s2a_capprobe_gs_occ_state ? s2a_capprobe_gs_occ_state() : NULL;
-    const char *gs_verdict = gs_probe ? strrchr(gs_probe, ':') : NULL;
-    int gs_enabled = f.geometryShader && gs_verdict && !strcmp(gs_verdict + 1, "supported");
+    // #3033：几何着色器能力只看设备是否启用了 geometryShader（vk_device.c 按设备支持启用）；
+    //   「几何 + 遮挡查询」组合不安全另由 g.dev->gs_occlusion_ok 管（绘制前结束遮挡查询，见 OCC_FORCED_VISIBLE），不再关掉几何着色器
+    int gs_enabled = f.geometryShader != VK_FALSE;
     if (gs_enabled) c->caps |= NVN_GPU_CAP_GEOMETRY;
     if (gs_enabled && f.vertexPipelineStoresAndAtomics) {
         c->storage_stages |= 1u << NVN_GPU_SH_GS;
@@ -2690,6 +2694,14 @@ static void fill_caps(struct nvn_gpu_vk *vk, const nvn_gpu_open_desc *d) {
 // ---------------------------------------------------------------- worker
 
 static uint32_t g_occl_declared_miss;   // 宿主用例（nvn_gpu_vk_test_occl_declared_miss）：声明槽那一段读回时当作没回来；0 = 不干预
+#ifndef __ANDROID__
+static int g_gsocc_no_force;   // 宿主用例负控（nvn_gpu_vk_test_gsocc_no_force）：读回不做「强制可见至少 1」（#3033）
+void nvn_gpu_vk_test_gsocc_no_force(int on);
+void nvn_gpu_vk_test_gsocc_no_force(int on) { g_gsocc_no_force = on; }
+#define GSOCC_NO_FORCE g_gsocc_no_force
+#else
+#define GSOCC_NO_FORCE 0
+#endif
 
 // 读 n 个遮挡查询的 64 位值和可用位（r[i][0] = 值，r[i][1] 非 0 = 可用）。段已完成，不等待；没可用的项值保持 0。返回没可用的个数。
 static uint32_t occl_read(VkQueryPool pool, uint32_t first, uint32_t n, uint64_t (*r)[2]) {
@@ -2748,6 +2760,7 @@ static void segment_done(struct vk_segment *s, int status, int code, const char 
             }
         }
         for (uint32_t i = 0; i < c->qmax_used; i++) if (c->q_used[i] & 6) occ[i] = 0;   // 未完成的槽（续不下去 / 有一段没读到）：读 0，不留部分和
+        for (uint32_t i = 0; i < c->qmax_used; i++) if ((c->q_used[i] & OCC_FORCED_VISIBLE) && !occ[i] && !GSOCC_NO_FORCE) occ[i] = 1;   // 强制可见（#3033）：至少 1
         d.occlusion = occ; d.nocclusion = c->qcount;
     }
     nvn_gpu_timestamp_result timestamps[NVN_GPU_TIMESTAMP_SLOTS] = {{0}};
@@ -6023,7 +6036,7 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
     *out = NULL;
     if (!s || !s->blob || !s->bytes) return fail(err, NVN_GPU_E_ARG, "着色器 blob 为空");
     if (s->stage == NVN_GPU_SH_GS && !(g.caps.caps & NVN_GPU_CAP_GEOMETRY))
-        return fail(err, NVN_GPU_E_UNSUPPORTED, "GS 未启用或探测未通过");
+        return fail(err, NVN_GPU_E_UNSUPPORTED, "设备没有 geometryShader，几何阶段不可用");
     if ((s->stage == NVN_GPU_SH_TCS || s->stage == NVN_GPU_SH_TES) && !(g.caps.caps & NVN_GPU_CAP_TESSELLATION))
         return fail(err, NVN_GPU_E_UNSUPPORTED, "细分着色器未启用或设备不支持 tessellationShader");
     if (s->kind != NVN_GPU_BLOB_SPIRV) return fail(err, NVN_GPU_E_UNSUPPORTED, "只收 SPIR-V blob（kind=%d）", s->kind);
@@ -6987,7 +7000,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     if (refusal) return fail(err, NVN_GPU_E_UNSUPPORTED, "图元 %u：%s", d->prim, refusal);
     const int is_patch = topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
     if (d->st[NVN_GPU_SH_GS].sh && !(g.caps.caps & NVN_GPU_CAP_GEOMETRY))
-        return fail(err, NVN_GPU_E_UNSUPPORTED, "GS 未启用或探测未通过");
+        return fail(err, NVN_GPU_E_UNSUPPORTED, "设备没有 geometryShader，几何阶段不可用");
     // 回放按 #696 展开需要客体顶点顺序的直接绘制；间接绘制使用合法的 Vulkan 原生拓扑。
     if (has_tcs || has_tes || is_patch) {
         if (!(g.caps.caps & NVN_GPU_CAP_TESSELLATION))
@@ -7253,6 +7266,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     vdi.pVertexBindingDivisors = vdiv;
     if (ndiv) vin.pNext = &vdi;
     p->first_instance_zero = ndiv != 0 && g.dev->vertex_divisor_requires_zero_first_instance;
+    p->has_gs = d->st[NVN_GPU_SH_GS].sh != NULL;
 
     VkPipelineInputAssemblyStateCreateInfo ia;
     memset(&ia, 0, sizeof ia);
@@ -9982,6 +9996,12 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
 
     if (!feedback_prepare(c, 0)) return;
     pass_materialize(c);
+    if (p->has_gs && c->q_active >= 0 && !g.dev->gs_occlusion_ok) {   // #3033：见 OCC_FORCED_VISIBLE
+        vkCmdEndQuery(c->cb, c->q_active_pool, c->q_active_idx);
+        c->q_used[c->q_active] |= OCC_FORCED_VISIBLE;
+        c->q_active = -1;
+        nvn_unimpl("gpu", "gs_occlusion_forced_visible", NULL);
+    }
     if (!pd_draw_check(c, p)) return;
     if (c->tsq && c->ntsp < TS_PASS_MAX) c->tsp[c->ntsp].draws++;
     if (!bind_descriptor_groups(c, p, 0)) return;
