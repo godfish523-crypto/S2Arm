@@ -3401,6 +3401,24 @@ int main(int argc, char **argv) {
         // 抄进 reason[320]（≤ 319 个字符），信封 {"schema":…,"code":"UNSUPPORTED_PROGRAM","message":"…"} 占 74 个，245 + 74 = 319 正好装下；
         // 再多一个字符 JSON 被截断、compiler_rejected 解析不出来，整条归成 unclassified。恰好 245 个字符的消息必须仍照常归类
         char edge[640], edge_msg[300];
+        // 超长消息（编译器把中间码 / 现场接在后面，整段 JSON 远超 319 个字符）：compile_request.c 按信封重拼、只截消息，code 与消息前缀保住，
+        //   照常归类，不再整条 unclassified（鸿蒙 MateBook 一款大型开放世界游戏：几何阶段折不掉的拒收带 [ir: …]，11 万笔全落成 unclassified）
+        char long_gs[1400], long_fact[1400], long_u[1400];
+        {
+            size_t n = (size_t)snprintf(long_gs, sizeof long_gs, "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"UNSUPPORTED_PROGRAM\",\"message\":\""
+                "geometryShader is not enabled in the profile and the geometry stage cannot be folded: geometry shader reads its outputs [ir:");
+            for (int i = 0; i < 200; i++) n += (size_t)snprintf(long_gs + n, sizeof long_gs - n, " Copy");
+            snprintf(long_gs + n, sizeof long_gs - n, "]\"}");
+            n = (size_t)snprintf(long_fact, sizeof long_fact, "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"MISSING_FACT\",\"message\":\""
+                "QueryTextureFormat has no source (stage=fs,handle=3,cbufSlot=-1,format=Unknown");
+            for (int i = 0; i < 150; i++) n += (size_t)snprintf(long_fact + n, sizeof long_fact - n, ",x%d=1", i);
+            snprintf(long_fact + n, sizeof long_fact - n, ")\"}");
+            // \uXXXX 转义铺满（C# 输出非 ASCII 时这样写）：截断点无论落在哪，都不能把一个 \uXXXX 截成半截
+            n = (size_t)snprintf(long_u, sizeof long_u, "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"UNSUPPORTED_PROGRAM\",\"message\":\"fs: texture handle from cbuf slot 4 is not implemented ");
+            for (int i = 0; i < 160; i++) n += (size_t)snprintf(long_u + n, sizeof long_u - n, "\\u4e2d");
+            snprintf(long_u + n, sizeof long_u - n, "\"}");
+            CHECK(strlen(long_gs) > 1000 && strlen(long_fact) > 1000 && strlen(long_u) > 900, "long error JSONs are far over 319 characters");
+        }
         {
             size_t n = (size_t)snprintf(edge_msg, sizeof edge_msg,
                 "fs: texture handle from cbuf slot 65538 is not implemented (handle=809517146, arrayLength=1, count=1, request=%064d)"
@@ -3424,11 +3442,13 @@ int main(int argc, char **argv) {
             "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"UNSUPPORTED_PROGRAM\",\"message\":\"fs: texture handle from cbuf slot 4 is not implemented (offset outside 64 KiB)"
                 " [kind=texture handle=-2147483648 word=0 word2=0 type=8 count=1 array=1 key=0123456789abcdef0123456789abcdef0123456789abcdef]\"}",
             edge,
+            long_gs, long_fact, long_u,
             "invalid error"};
         const char *reasons[] = {"cbuf_handle_unsupported", "separate_sampler_unsupported",
             "MISSING_FACT.QueryTextureArrayLengthFromBuffer", "MISSING_FACT.QueryTextureFormat",
             "MISSING_FACT.QueryTextureCoordNormalized", "MISSING_FACT.unclassified",
-            "cbuf_handle_unsupported", "cbuf_handle_unsupported", "cbuf_handle_unsupported", "unclassified"};
+            "cbuf_handle_unsupported", "cbuf_handle_unsupported", "cbuf_handle_unsupported",
+            "UNSUPPORTED_PROGRAM", "MISSING_FACT.QueryTextureFormat", "cbuf_handle_unsupported", "unclassified"};
         for (unsigned i = 0; i < sizeof errors / sizeof errors[0]; i++) {
             rp_shader_reset(); nvn_unimpl_reset(); last_stats[0] = last_reason[0] = 0;
             fake_compile_error = errors[i]; bind_pools(524288); compiler_calls = 0;
