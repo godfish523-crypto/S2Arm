@@ -1070,6 +1070,7 @@ static uint8_t g_plc_digest_saved[32];
 static size_t g_plc_loaded;   // 起局时交给驱动的旧缓存字节数（0 = 空缓存起步）；只进致命注记 plc=，玩家包里缓存日志不落会话日志
 static uint64_t g_plc_committed, g_plc_epoch;
 static uint64_t g_plc_first_ns, g_plc_every_ns, g_plc_thr_new;   // 触发的三个阈值：开会话时读一次
+static int g_plc_aux = 1;   // nvk_plc_aux（缺省 1）：后端辅助计算管线（解排 / D24 读回 / 冷守卫等）也经缓存建、计入 g_plc_made。开会话时读一次
 // 护 g_plc 的销毁与 g_plc_size_saved（触发取数据 vs 收尾；触发用 trylock，拿不到就让给别人）。
 // 缓存对象本身的并发不靠这把锁：创建缓存时没设 EXTERNALLY_SYNCHRONIZED = 实现内部同步（见 plc_open 的注释）；
 // 这把锁保护的是我们自己的状态：g_plc 的销毁不能和取数据撞上、g_plc_size_saved 的读写要成对。
@@ -3441,6 +3442,7 @@ static void plc_open(const char *dir) {
     }
     {   // 局中补写的阈值（缺省值见 g_plc_made 一节；条数至少 1，毫秒不取负）
         int n = nvn_plat_flag("nvk_plc_new", 64), f = nvn_plat_flag("nvk_plc_first_ms", 10000), e = nvn_plat_flag("nvk_plc_every_ms", 30000);
+        g_plc_aux = nvn_plat_flag("nvk_plc_aux", 1) != 0;
         g_plc_thr_new = n < 1 ? 1u : (uint64_t)n;
         g_plc_first_ns = (uint64_t)(f < 0 ? 0 : f) * 1000000ull;
         g_plc_every_ns = (uint64_t)(e < 0 ? 0 : e) * 1000000ull;
@@ -3834,7 +3836,7 @@ static int plc_close(uint64_t deadline) {
 
 // 缓存的宿主访问由驱动同步（见 plc_open）。辅助管线只计代际，避免在启动或持其他锁时触发取数。
 static VkResult plc_create_aux_compute(const VkComputePipelineCreateInfo *info, VkPipeline *pipe) {
-    VkPipelineCache cache = g_plc;
+    VkPipelineCache cache = g_plc_aux ? g_plc : VK_NULL_HANDLE;   // 关时辅助管线照建、不进缓存不计数（宿主单测只核游戏管线）
     VkResult result = vkCreateComputePipelines(g.d, cache, 1, info, NULL, pipe);
     if (result == VK_SUCCESS && cache)
         __atomic_add_fetch(&g_plc_made, 1, __ATOMIC_RELEASE);
