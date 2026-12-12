@@ -48,6 +48,8 @@
 "cheats.unnamed" = "未命名";
 "cheats.mac.settings" = "游戏设置";
 "cheats.mac.empty" = "此游戏没有金手指条目";
+"mouse.capture.hint.title" = "鼠标已锁定";
+"mouse.capture.hint.body" = "移动鼠标用来转动视角，按 Esc 释放。不想锁定：手柄设置 → 鼠标 → 移动鼠标时，选「不起作用」（只改这一款）。";
 "cheats.mac.readError" = "读不到金手指";
 "common.cancel" = "取消";
 "common.delete" = "删除";
