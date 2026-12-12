@@ -93,6 +93,7 @@ void rp_test_scalar_lookup(int sampler) { if (g_count_scalar) g_scalar_lookup[sa
 static int g_flag_ds_none = -1;   // --ds-none 档设 1：开关 nvk_ds_none（鸿蒙产品缺省开；其余档取代码缺省 0，ds_none_on 进程内只读一次）
 static int g_flag_ts_true = -1;   // 用例设：开关 nvk_ts_true（-1 = 缺省，同代码缺省：开）
 static int g_flag_report_ts_no_flush = -1;   // 用例设：开关 nvk_report_ts_no_flush（-1 = 缺省，同代码缺省：开）
+static int g_flag_clear_skip_zero = -1;   // 用例设：开关 nvk_clear_skip_zero（-1 = 缺省，同代码缺省：开）
 static int g_test_idle_split, g_test_split_override = -1;
 int nvn_plat_flag(const char *name, int dflt) {
     if (g_test_split_override >= 0 && !strcmp(name, "nvk_split")) return g_test_split_override;
@@ -112,6 +113,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_gwp_seq")) { const char *e = getenv("T_GWP"); return e ? atoi(e) : dflt; }
     if (!strcmp(name, "nvk_ts_true")) return g_flag_ts_true < 0 ? dflt : g_flag_ts_true;
     if (!strcmp(name, "nvk_report_ts_no_flush")) return g_flag_report_ts_no_flush < 0 ? dflt : g_flag_report_ts_no_flush;
+    if (!strcmp(name, "nvk_clear_skip_zero")) return g_flag_clear_skip_zero < 0 ? dflt : g_flag_clear_skip_zero;
     if (!strcmp(name, "nvk_buf_dirtylog")) return g_flag_buf_dirtylog < 0 ? dflt : g_flag_buf_dirtylog;
     if (!strcmp(name, "nvk_mirror2_max_mb")) return g_flag_mirror2_max_mb < 0 ? dflt : g_flag_mirror2_max_mb;
     if (!strcmp(name, "nvk_land_noresync")) return g_flag_land_noresync < 0 ? dflt : g_flag_land_noresync;
@@ -3427,7 +3429,9 @@ static nvn_gpu_pool_table g_pool_retired;
 static uint64_t g_pool_written;
 static unsigned g_pool_patched;
 static nvn_gpu_pool_item g_pool_last[16]; static uint32_t g_pool_last_n, g_pool_last_kind;
+static void (*g_pool_create_hook)(void);   // 建表回调里插一件事（rp_pool_table 建表在锁外、逐项取完视图之后调它）：模拟建表期间别的线程的事件
 nvn_gpu_rc nvn_gpu_pool_create(const nvn_gpu_pool_desc *d, nvn_gpu_pool_table *out, nvn_gpu_err *err) {
+    if (g_pool_create_hook) g_pool_create_hook();
     (void)err; g_pool_creates++; g_pool_last_n = d->count; g_pool_last_kind = d->kind;
     g_pool_written += d->count;
     for (uint32_t i = 0; i < d->count && i < 16; i++) g_pool_last[i] = d->items[i];
@@ -3438,9 +3442,11 @@ nvn_gpu_rc nvn_gpu_pool_create(const nvn_gpu_pool_desc *d, nvn_gpu_pool_table *o
         if (d->items[i].state == NVN_GPU_POOL_READY) (*out)->views[i] = d->items[i].resource.view;
     return (nvn_gpu_rc){NVN_GPU_OK};
 }
+static void (*g_pool_update_hook)(void);   // 增量补丁回调里插一件事（pool_update_delta 逐槽解析完、交还唤醒位之前调它）：模拟增量期间别的线程的 CPU 写
 nvn_gpu_rc nvn_gpu_pool_update(nvn_gpu_pool_table old, const nvn_gpu_pool_patch *p, uint32_t n,
                               nvn_gpu_pool_table *out, nvn_gpu_err *err) {
     (void)err;
+    if (g_pool_update_hook) g_pool_update_hook();
     *out = NULL;
     if (old->kind != NVN_GPU_POOL_IMAGE) return (nvn_gpu_rc){NVN_GPU_E_UNSUPPORTED};
     g_pool_patched += n;
@@ -3598,6 +3604,88 @@ static void t_pool_table_inc(void) {
         rp_view_pin_end();
     }
     g_flag_bindless_inc = 0;
+    res_fresh();
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+}
+
+// 整池组表只按图像作废（rp_res.c pool_wake_replay_locked、tex_free、rp_res_tex_gone）。池起点 16、长 16，号 18（第 2 槽）登记贴图 a。期望（手算）：
+//   ① 整表建表期间（建表回调里）游戏 CPU 写了 a → 建完下一次取表：建表 +0、补丁 1 项（只补 a 那槽）。改前：建表期间内容纪元变了 → 整表作废 → 建表 +1
+//   ② 放掉一张不在表里的贴图 c（号 40 建过存储，先注销再放）→ 再取表原表照用：建表 +0、补丁 0。改前：全局换底 → 建表 +1
+//   ③ 放掉表里 a 的贴图对象 → 它那槽重取：建表 +0、补丁 1 项
+static tex_t g_pwt_a;
+static void pwt_cpu_write(void) { nvn_be_tex_cpu_written(&g_pwt_a); }
+static void t_pool_wake_targeted(void) {
+    const int binc = g_flag_bindless_inc;
+    g_flag_bindless_inc = -1;   // -1 = 产品缺省（增量开）
+    nvn_be_sub_begin(); res_fresh();
+    const uint8_t dtt = NVN_TEXTURE_TARGET_2D + 1;
+    g_pwt_a = mk_tex(981, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    tex_t c = mk_tex(982, 0x8000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    nvn_be_set_tex_pool_n(48);
+    nvn_be_reg_tex(18, &g_pwt_a, NULL);
+    const char *why = NULL;
+    const int c0 = g_pool_creates; unsigned p0 = g_pool_patched;
+    g_pool_create_hook = pwt_cpu_write;
+    nvn_gpu_pool_table t1 = rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why);
+    g_pool_create_hook = NULL;
+    CHECK(t1 && !why && g_pool_creates - c0 == 1);
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    const int full1 = g_pool_creates - c0 - 1; const unsigned patch1 = g_pool_patched - p0;
+    nvn_be_reg_tex(40, &c, NULL);
+    CHECK(rp_view_by_id(40, &g_fake_cmd, NULL) != NULL);
+    nvn_be_unreg_tex_range(40, 1);
+    nvn_be_tex_release(&c);
+    p0 = g_pool_patched; int c1 = g_pool_creates;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    const int full2 = g_pool_creates - c1; const unsigned patch2 = g_pool_patched - p0;
+    nvn_be_tex_release(&g_pwt_a);
+    p0 = g_pool_patched; c1 = g_pool_creates;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    const int full3 = g_pool_creates - c1; const unsigned patch3 = g_pool_patched - p0;
+    printf("pool wake targeted: cpu-write-in-build full=%d patch=%u; free-unrelated full=%d patch=%u; free-member full=%d patch=%u expected=0/1 0/0 0/1\n",
+           full1, patch1, full2, patch2, full3, patch3);
+    CHECK(full1 == 0 && patch1 == 1 && full2 == 0 && patch2 == 0 && full3 == 0 && patch3 == 1);
+    nvn_be_unreg_tex_range(16, 16);
+    g_flag_bindless_inc = binc;
+    res_fresh();
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+}
+
+// 增量补丁期间又有别的图被 CPU 写（过场后游戏几乎每帧都写）：已补过的槽要清掉唤醒位，只留新写的那张。
+//   改前只有「这期间一次唤醒都没有」才清位，CPU 写不停时唤醒位只增不减，每次增量都把历史上唤醒过的槽全部重解析一遍，
+//   耗时随时间线性涨（12-08 安卓 vivo 一款大型 3D 游戏过场后：整表 0 次，增量 5 次/帧 42 → 2100 ms）。
+//   期望（手算）：表里 A、B 两张图；CPU 写 A 后取表，补丁期间 CPU 写 B → 这次补 1（A）；再取补 1（只有 B）；再取补 0。改前第二次补 2（A 又补一次）
+static tex_t g_pwr_b;
+static void pwr_cpu_write_b(void) { nvn_be_tex_cpu_written(&g_pwr_b); }
+static void t_pool_wake_clears_patched(void) {
+    const int binc = g_flag_bindless_inc;
+    g_flag_bindless_inc = -1;   // -1 = 产品缺省（增量开）
+    nvn_be_sub_begin(); res_fresh();
+    const uint8_t dtt = NVN_TEXTURE_TARGET_2D + 1;
+    tex_t a = mk_tex(983, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    g_pwr_b = mk_tex(984, 0x4000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    nvn_be_set_tex_pool_n(48);
+    nvn_be_reg_tex(18, &a, NULL); nvn_be_reg_tex(19, &g_pwr_b, NULL);
+    const char *why = NULL;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);   // 建表期间可能有的唤醒先补掉，之后从 0 数
+    const int c0 = g_pool_creates; unsigned p0 = g_pool_patched;
+    nvn_be_tex_cpu_written(&a);
+    g_pool_update_hook = pwr_cpu_write_b;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    g_pool_update_hook = NULL;
+    const unsigned d1 = g_pool_patched - p0; p0 = g_pool_patched;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    const unsigned d2 = g_pool_patched - p0; p0 = g_pool_patched;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    const unsigned d3 = g_pool_patched - p0;
+    const int full = g_pool_creates - c0;
+    printf("pool wake clears patched: patch=%u/%u/%u full=%d expected=1/1/0 full=0\n", d1, d2, d3, full);
+    CHECK(d1 == 1 && d2 == 1 && d3 == 0 && full == 0);
+    nvn_be_unreg_tex_range(16, 16);
+    g_flag_bindless_inc = binc;
     res_fresh();
     nvn_be_sub_commit();
     fake_complete(NVN_GPU_DONE_OK);
@@ -5170,6 +5258,64 @@ static void t_pass_fresh_zero(void) {
       p_clear_color *cc = put(&s, OP_CLEAR_COLOR, sizeof *cc); cc->index = 0; cc->mask = 0xf; cc->rgba[1] = 0.75f; end(&s);
       submit1(&s); fake_complete(NVN_GPU_DONE_OK);
       CHECK(g_npd == 1 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR && g_pd[0].color[0].clear.f[1] == 0.75f && g_nup == 0); }   // 整屏清除：按它的值
+}
+
+static void t_clear_skip_zero(void) {
+    // Step 2D7-A 契约（开关 nvk_clear_skip_zero，缺省 1；0 = 退回旧行为）：
+    // ① 全层 2D_ARRAY（单级多层 + layered 视图覆盖全部层）附件：开时延后给通道 LOAD_CLEAR（g_nup==0），关时照旧逐层填零（g_nup==4）。
+    // ② 负对照（部分层视图、多 mip 的 2D_ARRAY 附件）：即使开关开也必须保留填零（未覆盖区不得跳过）。
+    for (int mode = 0; mode < 2; mode++) {
+        const int on = mode == 0;
+        g_flag_clear_skip_zero = on ? -1 : 0;
+
+        // 全层 2D_ARRAY（单级 4 层，分层通道覆盖全部 4 层）+ 挂起整面清除
+        pass_fresh();
+        tex_t arr = mk_tex(796, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+        arr.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; arr.d.depth = 4; nvn_tex_layout(&arr.d, &arr.L);
+        nvn_be_sub_begin();
+        rp_pass_want_layered(&g_fake_cmd, 1);
+        p_set_rt rt = {.n = 1, .color = {&arr}};
+        rp_pass_set_rt(&g_fake_cmd, &rt);
+        p_clear_color cc = {.index = 0, .mask = 0xf, .rgba = {0.0f, 0.0f, 0.5f, 1.0f}};
+        rp_pass_clear_color(&g_fake_cmd, &cc, NULL);
+        rp_pass_prepare_draw(&g_fake_cmd, 0xfu);
+        CHECK(rp_pass_begin(&g_fake_cmd) == 1);
+        rp_pass_flush(&g_fake_cmd);
+        rp_pass_want_layered(&g_fake_cmd, 0);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_nup == (on ? 0 : 4) && g_npd == 1 && g_pd[0].layers == 4 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR);
+    }
+
+    // 负对照：部分层视图 / 多 mip 的 2D_ARRAY 附件在开关开时绝不跳过填零
+    g_flag_clear_skip_zero = -1;
+    {
+        pass_fresh();
+        tex_t arr = mk_tex(800, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+        arr.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; arr.d.depth = 4; nvn_tex_layout(&arr.d, &arr.L);
+        stream s = {0};
+        put_set_rt(&s, &arr, NULL);   // 非分层通道只挂第 0 层：未覆盖的 1..3 层必须填零
+        p_clear_color *cc = put(&s, OP_CLEAR_COLOR, sizeof *cc);
+        cc->index = 0; cc->mask = 0xf; cc->rgba[0] = 0.5f; cc->rgba[3] = 1.0f;
+        end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_nup == 4);
+    }
+    {
+        pass_fresh();
+        tex_t marr = mk_tex(801, 0, NVN_FORMAT_RGBA8, 16, 16, 2, 0);
+        marr.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; marr.d.depth = 2; nvn_tex_layout(&marr.d, &marr.L);
+        stream s = {0};
+        put_set_rt(&s, &marr, NULL);
+        p_clear_color *cc = put(&s, OP_CLEAR_COLOR, sizeof *cc);
+        cc->index = 0; cc->mask = 0xf; cc->rgba[0] = 0.5f; cc->rgba[3] = 1.0f;
+        end(&s);
+        nvn_be_sub_begin();
+        rp_pass_want_layered(&g_fake_cmd, 1);
+        nvn_be_exec(s.b);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        rp_pass_want_layered(&g_fake_cmd, 0);
+        CHECK(g_nup == 4);   // 2 级 × 2 层：mip 1 未覆盖，必须填零
+    }
+    g_flag_clear_skip_zero = -1; pass_fresh(); nvn_unimpl_reset();
 }
 static void t_pass_target_persists(void) {   // 目标跨提交保留，且不依赖已经被复用的命令内存
     pass_fresh();
@@ -13790,6 +13936,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--ds-none")) { g_flag_ds_none = 1; t_ds_next_stale_clear(); printf("ds none: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--sync-mid")) { t_sync_mid(); printf("sync mid: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--report-ts-no-flush")) { t_report_ts_no_flush(); printf("report ts no flush: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+    if (argc > 1 && !strcmp(argv[1], "--clear-skip-zero")) { t_clear_skip_zero(); printf("clear skip zero: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--sync-reuse")) { t_sync_reuse_after_gpu_write(); printf("sync reuse: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--mirror-disjoint")) { t_mirror_disjoint(); printf("mirror disjoint: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--pass-plan")) {
@@ -13861,6 +14008,8 @@ int main(int argc, char **argv) {
     t_registry();
     t_alias_builder_swizzle();
     t_pool_table();
+    t_pool_wake_targeted();
+    t_pool_wake_clears_patched();
 #ifdef S2A_TEST_TREG_SCRUB
     t_view_snap_grow();
 #endif
@@ -13903,6 +14052,7 @@ int main(int argc, char **argv) {
     t_split_pass();
     t_split_long_pass();
     t_pass_fresh_zero();
+    t_clear_skip_zero();
     t_frame_overlap();
     t_mirror_on_demand();
     t_mirror_no_switch();

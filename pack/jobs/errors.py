@@ -591,7 +591,9 @@ def gather_evidence(log, texts=()):
         if text is None:
             continue
         followed += 1
-        chunks.append((path, text))
+        # 来源只记文件名（同上主日志）：整条路径写进「归因 …：<路径> 里「<原文>」」后，脱敏按路径吞到行尾、把引号里的错误原文一起换成占位
+        #   （玩家机路径都在 /Users 下；12-11 门禁台临时目录在 /private/var 下时同样显形：「No space left on device」「build.log」都没了）
+        chunks.append((Path(path).name, text))
         queue += list(_log_paths(text))
     return chunks
 

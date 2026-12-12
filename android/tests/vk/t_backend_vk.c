@@ -54,6 +54,7 @@ int nvn_plat_window_size(void *native, uint32_t *w, uint32_t *h) { (void)native;
 // 开着时内容相同的组不再分配、UBO 走动态偏移，按「分配了几组」写的那几条期望在默认这遍里不比，像素期望照比；关的那遍保留原来的分配数期望）。
 static int g_memo_on = 1;        // 整套用例这一遍 nvk_desc_memo 的取值：main 开头按环境变量 S2A_TEST_DESC_MEMO 定（没设 = 1，生产缺省）
 static int g_dq_dflt_seen = -1;     // 后端传给 nvn_plat_flag("nvk_dq", dflt) 的缺省值（C-DQ-DFLT 核它 = 1：两级回放缺省开）
+static int g_bcdec_prewarm_off;     // 1 = 本用例的后端不起 BC 解码预热（c1581：close(0) 不许被与探针无关的后台编译挡在 bcdec_stop_until）
 static int g_memo_dflt_seen = -1;   // 没设环境变量时后端传给 nvn_plat_flag("nvk_desc_memo", dflt) 的缺省值（C208 核它 = 1：缺省开）
 static int g_shown_timing_test;
 static int g_land_test_on = -1;
@@ -107,6 +108,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_fbdrop") && g_fbdrop_flag != -2) return g_fbdrop_flag >= 0 ? g_fbdrop_flag : 2;   // -2 = 读成生产缺省（C201 核缺省档的行为）
     if (!strcmp(name, "nvk_stg_std") && g_stg_std_flag >= 0) return g_stg_std_flag;
     if ((!strcmp(name, "nvk_gpu_deswizzle") || !strcmp(name, "nvk_bcdec_prewarm")) && g_plc_test_game_only) return 0;
+    if (!strcmp(name, "nvk_bcdec_prewarm") && g_bcdec_prewarm_off) return 0;
     if (!strcmp(name, "nvk_pipe_cache") && g_plc_flag_off) return 0;
 #ifdef S2A_PIPE_CREATION_FEEDBACK_TEST
     if (!strcmp(name, "nvk_pipe_creation_feedback") && g_creation_feedback_off) return 0;
@@ -129,8 +131,10 @@ static unsigned g_msaa_log_2, g_msaa_log_8;
 #ifdef S2A_PIPE_CACHE_TAIL_TEST
 static _Atomic unsigned g_cache_final_complete, g_cache_final_partial;
 #endif
+static _Atomic unsigned g_xb_rewritten, g_xb_red;   // C55b：后端「barrier 前提前 return」改写的日志行（改写成功 / 认不得报红）
 void nvn_plat_log(int level, const char *cls, const char *text) {
     (void)level;
+    if (text && strstr(text, "：barrier 前提前 return ")) { if (strstr(text, "【红】")) g_xb_red++; else g_xb_rewritten++; }
 #ifdef S2A_PIPE_CACHE_TAIL_TEST
     if (text && strstr(text, "driver_blob_final ")) {
         g_cache_final_complete += strstr(text, " complete=1") != NULL;
@@ -1003,6 +1007,10 @@ static void c1581_report_probe_timeout(void) {
     nvn_gpu_err err = {0};
     memset(&g_report_probe_test, 0, sizeof g_report_probe_test);
     g_report_probe_test.active = 1;
+    // close 先等 BC 解码预热线程（bcdec_stop_until），再等校时探针。慢的 lavapipe（CI）上 open 时起的预热要编几百毫秒，
+    //   close(0) 在预热那一步就超时返回、走不到探针，替身只藏过 1 次完成（#3007：CI 上 1017–1023 连环红，日志里预热耗时 541 ms）。
+    //   本用例只测探针的生命周期：不起预热，close 的结果只由探针决定，快慢机器一样。
+    g_bcdec_prewarm_off = 1;
     const int opened = open_backend();
     CHECK(opened && g_report_probe_test.timeouts == 1 && g_report_probe_test.pool && g_report_probe_test.query && g_report_probe_test.fence,
           "校时探针：提交后的首次 fence 等待应超时，open=%d timeouts=%u", opened, g_report_probe_test.timeouts);
@@ -1028,6 +1036,7 @@ static void c1581_report_probe_timeout(void) {
     } else if (opened) {
         CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "校时探针清理：%s", err.why);
     }
+    g_bcdec_prewarm_off = 0;
     printf("校时探针生命周期：超时=%u 完成=%d 命令池=%u 查询池=%u 栅栏=%u\n",
            g_report_probe_test.timeouts, g_report_probe_test.completed, g_report_probe_test.destroys,
            g_report_probe_test.query_destroys, g_report_probe_test.fence_destroys);
@@ -4810,6 +4819,44 @@ static void c55_compute(const char *dir) {
     nvn_gpu_buf_release(ind, NULL, NULL);
     nvn_gpu_buf_release(buf, NULL, NULL);
     nvn_gpu_shader_release(sh); free(cm);
+}
+
+// C55b：barrier 前提前 return 的计算着色器（cs_exit_barrier.comp）经后端装载改写后在真驱动上派发。
+//   期望值按 GLSL 语义手算：i < 40 的线程写 d[i] = sh2[(i + 2) % 40]，其中 sh2[j] = sh0[(j + 1) % 48] + 1000、sh0[k] = 3k + 1；
+//   j < 40 时 (j + 1) % 48 = j + 1，所以 d[i] = 3 * ((i + 2) % 40 + 1) + 1 + 1000。i ≥ 40 的线程已退出，d[i] 保持哨兵。
+//   退出的线程若没被拦住、继续往下执行，会写 d[40..63]，这里就红。
+static nvn_gpu_pipe mk_cpipe(const char *dir, const char *name, const nvn_gpu_layout *lay, nvn_gpu_shader *sh_out);
+static void c55b_cs_exit_barrier(const char *dir) {
+    nvn_gpu_layout_ent ce; memset(&ce, 0, sizeof ce);
+    ce.set = 0; ce.cls = NVN_GPU_RES_SSBO; ce.access = NVN_GPU_ACC_W; ce.binding = 0; ce.count = 1; ce.stages = 1u << NVN_GPU_SH_CS;
+    nvn_gpu_layout cl; memset(&cl, 0, sizeof cl); cl.ent = &ce; cl.nent = 1;
+    const unsigned rew0 = g_xb_rewritten, red0 = g_xb_red;
+    nvn_gpu_shader sh = NULL;
+    nvn_gpu_pipe cp = mk_cpipe(dir, "cs_exit_barrier.comp", &cl, &sh);
+    CHECK(g_xb_rewritten == rew0 + 1 && g_xb_red == red0, "C55b 装载时改写：期望改写 1 次、报红 0 次 → 改写 %u 次、报红 %u 次",
+          g_xb_rewritten - rew0, g_xb_red - red0);
+    if (!cp) { if (sh) nvn_gpu_shader_release(sh); return; }
+    const uint32_t sentinel = 0xA5A5A5A5u;
+    uint32_t data[64]; for (uint32_t i = 0; i < 64; i++) data[i] = sentinel;
+    nvn_gpu_buf buf = make_buf(sizeof data, NVN_GPU_MEM_SHARED, data);
+    nvn_gpu_binding b; memset(&b, 0, sizeof b);
+    b.ent = 0; b.cls = NVN_GPU_RES_SSBO; b.u.b.buf = buf; b.u.b.off = 0; b.u.b.len = sizeof data;
+    nvn_gpu_cmd c = begin_cmd();
+    nvn_gpu_set_pipe(c, cp);
+    nvn_gpu_bind(c, NVN_GPU_SH_CS, &b, 1);
+    nvn_gpu_dispatch(c, cp, 1, 1, 1, NULL, 0);
+    nvn_gpu_err e;
+    CHECK(OK(nvn_gpu_cmd_commit(c, 21, on_done, NULL, &e)), "C55b commit：%d %s", e.rc.code, e.why);
+    CHECK(OK(nvn_gpu_fence_wait(21, S2A_TEST_FENCE_NS, &e)), "C55b wait：%d %s", e.rc.code, e.why);
+    uint32_t rd[64]; memcpy(rd, buf_cpu(buf), sizeof rd);
+    int bad = 0, first = -1;
+    for (uint32_t i = 0; i < 64; i++) {
+        const uint32_t want = i < 40 ? 3u * ((i + 2u) % 40u + 1u) + 1u + 1000u : sentinel;
+        if (rd[i] != want) { bad++; if (first < 0) first = (int)i; }
+    }
+    CHECK(bad == 0, "C55b 派发结果：期望 0 项不符 → %d 项（首个 d[%d] = 0x%x）", bad, first, first >= 0 ? rd[first] : 0);
+    nvn_gpu_buf_release(buf, NULL, NULL);
+    nvn_gpu_shader_release(sh);
 }
 
 // ---------- C56–C68：D8 补口（资源类别 + push 常量）契约用例 + D9 静默错复现 ----------
@@ -12963,6 +13010,7 @@ int main(int argc, char **argv) {
     c53_cube_array(argv[1]);
     c54_3d(argv[1]);
     c55_compute(argv[1]);
+    c55b_cs_exit_barrier(argv[1]);
     nvn_gpu_err e15;
     CHECK(OK(nvn_gpu_close(5000000000ull, &e15)), "C44 close：%d %s", e15.rc.code, e15.why);
     if (!open_backend()) return 1;
