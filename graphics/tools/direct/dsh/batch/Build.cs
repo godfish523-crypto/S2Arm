@@ -1104,11 +1104,50 @@ sealed class BlobFile
     //   段 = 1 字节标记（0 原样 / 1 zlib）+ 4 字节原长 + 数据；不到 MinZ 字节的小段（反射 json 等）原样存，省压缩开销
     const int MinZ = 512;
     //   只压文本（compress = true：MSL 源码、待编源码）。库与反射不压：发布打包单线程逐个读库，解压让它从 10 秒变 32 秒（怪猎崛起两局同负载对比），省下的不值
-    readonly Microsoft.Win32.SafeHandles.SafeFileHandle h; readonly bool z; long tail, raw;
-    public BlobFile(string path, bool compress) { z = compress; h = File.OpenHandle(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, FileOptions.DeleteOnClose); }
-    public long Length => Interlocked.Read(ref tail);   // 盘上字节（压缩后）
+    // 分块（chunk > 0，12-11 Windows 出 iOS 包峰值）：按约 chunk 字节一块分文件写（一条不跨块，超过 chunk 的一条独占一块），每块记还活着的字节；
+    //   Release(段) 减活字节，块已封口（后面开了新块）且活字节为 0 就关句柄（DeleteOnClose，文件即删）。发布打包边读边放，
+    //   编好的库不再「暂存全量 + 包里全量」两份并存。chunk = 0：一个文件（原样）。偏移是全局的（各块首尾相接），调用方不感知分块
+    sealed class Chunk { public long Start, Size, Live; public Microsoft.Win32.SafeHandles.SafeFileHandle H; public bool Sealed, Gone; }
+    readonly List<Chunk> chunks = new(); readonly object gate = new(); readonly string path; readonly long chunk; readonly bool z; long tail, raw;
+    public BlobFile(string path, bool compress, long chunk = 0) { z = compress; this.path = path; this.chunk = chunk; }
+    public long Length => Interlocked.Read(ref tail);   // 盘上字节（压缩后；分块时含已放掉的块）
     public long RawLength => Interlocked.Read(ref raw);   // 写进来的原始字节
-    public void Close() => h.Dispose();   // DeleteOnClose：文件随之删掉，之后再读抛 ObjectDisposedException
+    public int LiveChunks { get { lock (gate) return chunks.Count(c => !c.Gone); } }   // 还在盘上的块数（单测读）
+    public void Close() { lock (gate) foreach (var c in chunks) if (!c.Gone) { c.H.Dispose(); c.Gone = true; } }   // DeleteOnClose：文件随之删掉，之后再读抛错
+    Chunk Alloc(int len, out long off)   // 在当前块尾留 len 字节（锁内）；当前块装不下（且不空）就封口、开新块
+    {
+        lock (gate)
+        {
+            var cur = chunks.Count > 0 ? chunks[^1] : null;
+            if (cur == null || (chunk > 0 && cur.Size > 0 && cur.Size + len > chunk))
+            {
+                if (cur != null) { cur.Sealed = true; if (cur.Live <= 0 && !cur.Gone) { cur.H.Dispose(); cur.Gone = true; } }
+                cur = new Chunk { Start = tail, H = File.OpenHandle(chunks.Count == 0 ? path : $"{path}.{chunks.Count}", FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, FileOptions.DeleteOnClose) };
+                chunks.Add(cur);
+            }
+            off = tail; tail += len; cur.Size += len; cur.Live += len; return cur;
+        }
+    }
+    Chunk At(long off)
+    {
+        lock (gate)
+        {
+            int lo = 0, hi = chunks.Count - 1;
+            while (lo < hi) { int mid = (lo + hi + 1) / 2; if (chunks[mid].Start <= off) lo = mid; else hi = mid - 1; }
+            var c = chunks[lo]; if (c.Gone) throw new IOException($"出库数据文件的这一段已放掉（偏移 {off}）"); return c;
+        }
+    }
+    /// <summary>这一段不再读：所在块已封口且活字节归零就删块文件（同一段只该放一次，调用方保证）</summary>
+    public void Release((long Off, int Len) e)
+    {
+        lock (gate)
+        {
+            int lo = 0, hi = chunks.Count - 1;
+            while (lo < hi) { int mid = (lo + hi + 1) / 2; if (chunks[mid].Start <= e.Off) lo = mid; else hi = mid - 1; }
+            var c = chunks[lo]; if (c.Gone) return;
+            c.Live -= e.Len; if (c.Sealed && c.Live <= 0) { c.H.Dispose(); c.Gone = true; }
+        }
+    }
     // 写读都不整段另拷（12-09 出包分堆档大对象堆 OOM：库与源码是 MB 级，原先写时拼一份「头 + 数据」、读时先读整段再切出数据，每次多一份进大对象堆的整段拷贝）：
     //   原样段分两次写头与数据；压缩段直接写 MemoryStream 的内部缓冲；原样段读先读 5 字节头、数据直接读进结果数组
     public (long Off, int Len) Write(ReadOnlySpan<byte> b)
@@ -1117,15 +1156,15 @@ sealed class BlobFile
         Interlocked.Add(ref raw, b.Length);
         if (!z || b.Length < MinZ)
         {
-            int len = 5 + b.Length; long off = Interlocked.Add(ref tail, len) - len;
-            RandomAccess.Write(h, hd, off); RandomAccess.Write(h, b, off + 5); return (off, len);
+            int len = 5 + b.Length; var c = Alloc(len, out long off);
+            RandomAccess.Write(c.H, hd, off - c.Start); RandomAccess.Write(c.H, b, off - c.Start + 5); return (off, len);
         }
         var ms = new MemoryStream(b.Length / 3 + 64); hd[0] = 1; ms.Write(hd);
         using (var zs = new ZLibStream(ms, CompressionLevel.Fastest, leaveOpen: true)) zs.Write(b);
-        int n = (int)ms.Length; long o = Interlocked.Add(ref tail, n) - n;
-        RandomAccess.Write(h, ms.GetBuffer().AsSpan(0, n), o); return (o, n);
+        int n = (int)ms.Length; var c2 = Alloc(n, out long o);
+        RandomAccess.Write(c2.H, ms.GetBuffer().AsSpan(0, n), o - c2.Start); return (o, n);
     }
-    void ReadAt(Span<byte> dst, long off) { for (int got = 0; got < dst.Length;) { int n = RandomAccess.Read(h, dst[got..], off + got); if (n <= 0) throw new IOException("出库数据文件读不全"); got += n; } }
+    void ReadAt(Span<byte> dst, long off) { var c = At(off); for (int got = 0; got < dst.Length;) { int n = RandomAccess.Read(c.H, dst[got..], off - c.Start + got); if (n <= 0) throw new IOException("出库数据文件读不全"); got += n; } }
     public byte[] Read((long Off, int Len) e)
     {
         Span<byte> hd = stackalloc byte[5]; ReadAt(hd, e.Off);
@@ -1146,7 +1185,7 @@ sealed class Side
 {
     readonly BlobFile bf, tx; volatile bool txGone; readonly ConcurrentDictionary<string, (long, int)> f = new(StringComparer.Ordinal);
     readonly System.Runtime.CompilerServices.ConditionalWeakTable<byte[], System.Runtime.CompilerServices.StrongBox<(long, int)>> seen = new(), seenTx = new();
-    public Side(string dir) { bf = new BlobFile(Path.Combine(dir, $"side_{Guid.NewGuid():N}.dat"), compress: false); tx = new BlobFile(Path.Combine(dir, $"side_{Guid.NewGuid():N}.src.dat"), compress: true); }
+    public Side(string dir, long chunk = 0) { bf = new BlobFile(Path.Combine(dir, $"side_{Guid.NewGuid():N}.dat"), compress: false, chunk: chunk > 0 ? chunk : ChunkBytes); tx = new BlobFile(Path.Combine(dir, $"side_{Guid.NewGuid():N}.src.dat"), compress: true); }
     static bool IsText(string n) => n.EndsWith(".metal", StringComparison.Ordinal);
     BlobFile Of(string n) { if (!IsText(n)) return bf; if (txGone) throw new InvalidOperationException($"源码已放（DropText 之后）还在取 {n}"); return tx; }
     public byte[] Get(string n) => f.TryGetValue(n, out var e) ? Of(n).Read(e) : null;
@@ -1161,6 +1200,17 @@ sealed class Side
         f[n] = box.Value;
     }
     public void Drop(string n) => f.TryRemove(n, out _);
+    /// <summary>库 / 反射分块写的块大小（256 MB；单测经构造参数给小值）：发布打包读完一段就放（Release），整块放完即删块文件</summary>
+    const long ChunkBytes = 256L << 20;
+    readonly HashSet<long> released = new();
+    /// <summary>n 的字节之后不再读（发布打包写进分片之后）：同一位置（Alias / 同一数组 Put）只放一次；源码不在这里放（DropText）</summary>
+    public void Release(string n)
+    {
+        if (IsText(n) || !f.TryGetValue(n, out var e)) return;
+        lock (released) if (!released.Add(e.Item1)) return;
+        bf.Release(e);
+    }
+    public int LiveChunks => bf.LiveChunks;
     /// <summary>to 指向 from 已有的那份字节（不再写一遍）；from 不在 → false。批库给同批各键（Build.UnityFlush Put）：原先 Get 出新数组再 Put，
     /// 同一份批库在数据文件里多写一遍（v0.2.6：0400A3A01EE4C000 冷出到编批库 11.5 GB 时盘涨约 3 倍于批库量，这是其中一倍）</summary>
     public bool Alias(string from, string to) { if (!f.TryGetValue(from, out var e) || IsText(from) != IsText(to)) return false; f[to] = e; return true; }
@@ -1179,6 +1229,7 @@ sealed class Side
     {
         readonly Side s; public View(Side side) { s = side; }
         public string Ident(string k) => s.Ident(k);
+        public void Release(string k) => s.Release(k);
         public byte[] this[string k] => s.Get(k) ?? throw new KeyNotFoundException(k);
         public IEnumerable<string> Keys => s.f.Keys;
         public IEnumerable<byte[]> Values => s.f.Keys.Select(s.Get);
@@ -1792,5 +1843,29 @@ static partial class LibPack
         var view = side.All;
         check(view is ISharedBytes, "Side.All 实现 ISharedBytes（发布打包据此给 ident）");
         @case("side", side.Get, view is ISharedBytes sb ? sb.Ident : null, names[..3]);
+
+        // ③ 分块暂存 + 发布打包边读边放（12-11 Windows 出 iOS 包峰值）：6 支各约 100 KB 的库，块 300 KB → 3 块（一条不跨块，期望按 300 000 ÷ (100 000 + 5) 手算每块 2 支）。
+        //   给 consumed 打包后：已封口的前 2 块读完即删，只剩还没封口的最后 1 块；每个键从索引取回的字节 = 原字节（按 Packed 读容器，不调被测打包）。
+        //   对照：同样的暂存不给 consumed（原样按键序）→ 3 块都还在
+        string[] six = Enumerable.Range(0, 6).Select(i => $"00000000000000a{i}_bv.metallib").ToArray();
+        var blobs = six.Select((n, i) => { var b = new byte[100_000]; new Random(4000 + i).NextBytes(b); return b; }).ToArray();
+        (Side S, string Dir) Fill(string label)
+        {
+            var dir = Path.Combine(tmp, label); Directory.CreateDirectory(dir);
+            var sd = new Side(dir, chunk: 300_000); for (int i = 0; i < 6; i++) sd.Put(six[5 - i], blobs[5 - i]);   // 写入顺序与键序相反：证明按暂存位置读
+            return (sd, dir);
+        }
+        var (s1, d1) = Fill("chunk-rel");
+        check(s1.LiveChunks == 3, $"分块：6 支 × 100 KB、块 300 KB → 3 块（实得 {s1.LiveChunks}）");
+        var o1 = Path.Combine(d1, "out"); Directory.CreateDirectory(o1);
+        var (bad1, _) = PackFiles(six, s1.Get, o1, "0a7dae3c1e7b", null, s1.Ident, consumed: s1.Release);
+        check(bad1.Count == 0 && s1.LiveChunks == 1, $"给 consumed 打包后已封口的 2 块读完即删、只剩未封口的 1 块（实得 {s1.LiveChunks} 块；{string.Join(" / ", bad1)}）");
+        var pk = new Packed(o1);
+        check(six.Select((n, i) => (n, i)).All(t => pk.Get(Convert.ToUInt64(t.n[..16], 16), 3)?.AsSpan().SequenceEqual(blobs[t.i]) == true),
+            "按暂存位置写分片后，每个键从索引取回的字节 = 原字节（索引仍按键序）");
+        var (s2, d2) = Fill("chunk-keep");
+        var o2 = Path.Combine(d2, "out"); Directory.CreateDirectory(o2);
+        var (bad2, _) = PackFiles(six, s2.Get, o2, "0a7dae3c1e7b", null, s2.Ident);
+        check(bad2.Count == 0 && s2.LiveChunks == 3, $"对照：不给 consumed（原样按键序）→ 3 块都还在（实得 {s2.LiveChunks}）");
     }
 }
