@@ -183,7 +183,10 @@ hdr runtime/src/reg_raw.inc
 hdr runtime/src/reloc_class.h
 hdr runtime/src/ro_find.h
 hdr runtime/src/selfsign_certs.inc
+hdr runtime/src/snap_dw.h
+hdr runtime/src/snap_hofix.h
 hdr runtime/src/snap_memfile.h
+hdr runtime/src/snap_wq.h
 hdr runtime/src/snapalias.h
 hdr runtime/src/snapfile.h
 hdr runtime/src/snapfmt.h
@@ -307,6 +310,9 @@ lib graphics/nvn/gfx/nvn/nvn_rscale_ops.inc
 lib graphics/nvn/gfx/nvn/nvn_session.inc
 lib graphics/nvn/gfx/nvn/nvn_size_abi.inc
 lib graphics/nvn/gfx/nvn/nvn_snap.inc
+lib graphics/nvn/gfx/nvn/nvn_snap_gpu.inc
+lib graphics/nvn/gfx/nvn/nvn_snap_rb.inc
+lib graphics/nvn/gfx/nvn/nvn_snap_src.inc
 lib graphics/nvn/gfx/nvn/nvn_sparse_tex.inc
 lib graphics/nvn/gfx/nvn/nvn_stex.inc
 lib graphics/nvn/gfx/nvn/nvn_tensor.inc
