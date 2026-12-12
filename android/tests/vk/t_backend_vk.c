@@ -11985,7 +11985,7 @@ static void c1072_sample_guard(const char *dir) {
             pass.color[0].view = ov; pass.color[0].load = NVN_GPU_LOAD_CLEAR; pass.color[0].store = NVN_GPU_STORE_STORE;
             nvn_gpu_pass_begin(c, &pass); nvn_gpu_set_pipe(c, pipe);
             nvn_gpu_binding b = {0}; b.cls = NVN_GPU_RES_TEX_SAMP; b.u.ts.view = tv; b.u.ts.samp = samp;
-            nvn_gpu_bind(c, NVN_GPU_SH_FS, &b, 1);
+            nvn_gpu_bind(c, NVN_GPU_SH_FS, &b, 1); nvn_gpu_pass_end(c);
             nvn_gpu_rc cr = nvn_gpu_cmd_commit(c, 1, on_done, NULL, &e);
             if (info.samples == 1) {
                 CHECK(cr.code == NVN_GPU_E_UNSUPPORTED && strstr(e.why, "msaa_sampled_single"),
