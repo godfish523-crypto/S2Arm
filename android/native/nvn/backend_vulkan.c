@@ -792,6 +792,7 @@ struct nvn_gpu_vk {
     int buf_creates_active;   // 已准入的共享 slab 缓冲创建，close 须等发布或回滚结束
     int commit_active;   // 正在 commit 的线程数：close 要等它归零才拆资源
     int pipe_calls_active;   // 已准入的图形 / 计算管线调用；close 锁住入口后等它们完整退出
+    int tex_calls_active;    // 贴图建图和后台备块都借用仍活着的 VkDevice
     int close_active;    // 已有一个线程在跑 close，防止重复 join
     _Atomic int device_lost;
     uint64_t completed;
@@ -1801,6 +1802,7 @@ struct tex_sub_slab {
     uint32_t type;
     uint32_t live_allocs;
     uint64_t live_bytes;
+    int spare;
 };
 
 static struct {
@@ -1840,6 +1842,8 @@ static VkDeviceSize texsub_slab_size_for(uint32_t same_type_slabs, VkDeviceSize 
     return target >= min_sz ? target : min_sz;
 }
 
+#include "backend_vulkan_texsub_async.inc"
+
 static void texsub_note_vk_alloc(int dedicated) {
     pthread_mutex_lock(&g_texsub_mu);
     if (dedicated) g_texsub.vk_alloc_dedicated++;
@@ -1847,86 +1851,114 @@ static void texsub_note_vk_alloc(int dedicated) {
     pthread_mutex_unlock(&g_texsub_mu);
 }
 
+static void texsub_claim_locked(int block, uint64_t off, VkDeviceSize size, int reuse,
+                                VkDeviceMemory *mem_out, VkDeviceSize *off_out, int *block_out) {
+    struct tex_sub_slab *s = &g_texsub.slabs[block];
+    if (s->spare) {
+        s->spare = 0;
+        atomic_fetch_add_explicit(&g_texsub_async.ready_hit, 1, memory_order_relaxed);
+    }
+    s->live_allocs++;
+    s->live_bytes += size;
+    g_texsub.live_allocs++;
+    g_texsub.live_bytes += size;
+    if (g_texsub.live_bytes > g_texsub.peak_live_bytes) g_texsub.peak_live_bytes = g_texsub.live_bytes;
+    g_texsub.sub_hit++;
+    g_texsub.sub_reuse += reuse;
+    *mem_out = s->mem;
+    *off_out = off;
+    *block_out = block;
+}
+
+// Reclaim only unused speculative backing on the exhausted heap. Calls to the
+// driver, including those on the foreground fallback, stay outside the pool lock.
+static VkResult texsub_fg_allocate(VkDevice device, const VkMemoryAllocateInfo *info, VkDeviceMemory *out) {
+    const VkResult result = vkAllocateMemory(device, info, NULL, out);
+    if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY) return result;
+    VkDeviceMemory evict[TEX_SUB_IDLE_KEEP];
+    unsigned n = 0;
+    const VkPhysicalDeviceMemoryProperties *props = &g.dev->memory;
+    const uint32_t heap = props->memoryTypes[info->memoryTypeIndex].heapIndex;
+    pthread_mutex_lock(&g_texsub_mu);
+    for (int i = 0; i < g_texsub.alloc.block_n && n < TEX_SUB_IDLE_KEEP; i++) {
+        const struct tex_sub_slab *s = &g_texsub.slabs[i];
+        if (s->spare && !s->live_allocs && props->memoryTypes[s->type].heapIndex == heap)
+            evict[n++] = texsub_detach_locked(i);
+    }
+    pthread_mutex_unlock(&g_texsub_mu);
+    for (unsigned i = 0; i < n; i++) vkFreeMemory(device, evict[i], NULL);
+    return n ? vkAllocateMemory(device, info, NULL, out) : result;
+}
+
 static int texsub_alloc(VkDevice d, VkDeviceSize size, VkDeviceSize align, uint32_t type,
                         VkDeviceMemory *mem_out, VkDeviceSize *off_out, int *block_out) {
     if (!size || size > TEX_SUB_MAX_ALLOC || align > TEX_SUB_MAX_ALIGN) return -1;
     const VkDeviceSize al = align ? align : 1;
+    const int prof = atomic_load_explicit(&g_texsub_prof, memory_order_relaxed);
+    const uint64_t lock_start = prof ? now_ns() : 0;
     pthread_mutex_lock(&g_texsub_mu);
-    // 先尝试复用已有活跃块（紧凑装填），再尝试复用已保留的空闲热块
+    if (prof) atomic_fetch_add_explicit(&g_texsub_async.fg_wait_ns, now_ns() - lock_start, memory_order_relaxed);
+
+    // Pack active slabs before consuming idle ones.
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < g_texsub.alloc.block_n; i++) {
             if (!g_texsub.alloc.blocks[i].live || g_texsub.slabs[i].type != type) continue;
             if ((pass == 0) != (g_texsub.slabs[i].live_allocs > 0)) continue;
-            uint64_t off = 0;
+            uint64_t off;
             if (s2a_sub_alloc_in(&g_texsub.alloc, i, size, al, &off) == 0) {
-                g_texsub.slabs[i].live_allocs++;
-                g_texsub.slabs[i].live_bytes += size;
-                g_texsub.live_allocs++;
-                g_texsub.live_bytes += size;
-                if (g_texsub.live_bytes > g_texsub.peak_live_bytes) g_texsub.peak_live_bytes = g_texsub.live_bytes;
-                g_texsub.sub_hit++;
-                g_texsub.sub_reuse++;
-                *mem_out = g_texsub.slabs[i].mem;
-                *off_out = off;
-                *block_out = i;
+                texsub_claim_locked(i, off, size, 1, mem_out, off_out, block_out);
+                texsub_request_locked(type, al);
                 pthread_mutex_unlock(&g_texsub_mu);
                 return 0;
             }
         }
     }
-    if (g_texsub.live_slabs >= S2A_SUB_MAX_BLOCKS) {
+    atomic_fetch_add_explicit(&g_texsub_async.miss, 1, memory_order_relaxed);
+    if (g_texsub.live_slabs + g_texsub_worker.growing + texsub_reserved_locked() >= S2A_SUB_MAX_BLOCKS) {
         pthread_mutex_unlock(&g_texsub_mu);
         return -1;
     }
     uint32_t same_type = 0;
     for (int i = 0; i < g_texsub.alloc.block_n; i++)
         if (g_texsub.alloc.blocks[i].live && g_texsub.slabs[i].type == type) same_type++;
-    VkDeviceSize slab_sz = texsub_slab_size_for(same_type, size, al);
-    VkMemoryAllocateInfo ai;
-    memset(&ai, 0, sizeof ai);
-    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    ai.allocationSize = slab_sz;
-    ai.memoryTypeIndex = type;
+    g_texsub_worker.growing++;
+    pthread_mutex_unlock(&g_texsub_mu);
+
+    VkMemoryAllocateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = texsub_slab_size_for(same_type, size, al),
+        .memoryTypeIndex = type,
+    };
     VkDeviceMemory mem = VK_NULL_HANDLE;
-    if (vkAllocateMemory(d, &ai, NULL, &mem) != VK_SUCCESS) {
-        // 大 slab 分配失败时退回最小 8 MiB 再试一次；仍失败则回退到常规单张分配
-        VkDeviceSize fallback_sz = s2a_sub_align_up(size, al);
-        if (fallback_sz < (8ull << 20)) fallback_sz = (8ull << 20);
-        if (fallback_sz < slab_sz) {
-            slab_sz = fallback_sz;
-            ai.allocationSize = slab_sz;
-            if (vkAllocateMemory(d, &ai, NULL, &mem) != VK_SUCCESS) mem = VK_NULL_HANDLE;
-        }
+    const uint64_t grow_start = prof ? now_ns() : 0;
+    VkResult result = texsub_fg_allocate(d, &info, &mem);
+    const VkDeviceSize min_size = 8ull << 20;
+    if (result != VK_SUCCESS && info.allocationSize > min_size) {
+        info.allocationSize = min_size;
+        result = texsub_fg_allocate(d, &info, &mem);
     }
-    if (!mem) {
+    if (prof) atomic_fetch_add_explicit(&g_texsub_async.sync_grow_ns, now_ns() - grow_start, memory_order_relaxed);
+
+    const uint64_t publish_start = prof ? now_ns() : 0;
+    pthread_mutex_lock(&g_texsub_mu);
+    if (prof) atomic_fetch_add_explicit(&g_texsub_async.fg_wait_ns, now_ns() - publish_start, memory_order_relaxed);
+    g_texsub_worker.growing--;
+    if (result != VK_SUCCESS) {
         pthread_mutex_unlock(&g_texsub_mu);
         return -1;
     }
-    int blk = s2a_sub_add_block(&g_texsub.alloc, type, slab_sz, 0);
-    if (blk < 0) {
-        pthread_mutex_unlock(&g_texsub_mu);
-        vkFreeMemory(d, mem, NULL);
-        return -1;
-    }
-    uint64_t off = 0;
-    if (s2a_sub_alloc_in(&g_texsub.alloc, blk, size, al, &off) != 0) {
-        s2a_sub_remove_block(&g_texsub.alloc, blk);
-        pthread_mutex_unlock(&g_texsub_mu);
-        vkFreeMemory(d, mem, NULL);
-        return -1;
-    }
-    g_texsub.slabs[blk] = (struct tex_sub_slab){ .mem = mem, .size = slab_sz, .type = type, .live_allocs = 1, .live_bytes = size };
-    g_texsub.live_slabs++;
-    g_texsub.slab_bytes += slab_sz;
-    if (g_texsub.slab_bytes > g_texsub.peak_slab_bytes) g_texsub.peak_slab_bytes = g_texsub.slab_bytes;
-    g_texsub.live_allocs++;
-    g_texsub.live_bytes += size;
-    if (g_texsub.live_bytes > g_texsub.peak_live_bytes) g_texsub.peak_live_bytes = g_texsub.live_bytes;
     g_texsub.vk_alloc_slab++;
-    g_texsub.sub_hit++;
-    *mem_out = mem;
-    *off_out = off;
-    *block_out = blk;
+    const int block = texsub_publish_locked(mem, info.allocationSize, type, 0);
+    uint64_t off;
+    if (block < 0 || s2a_sub_alloc_in(&g_texsub.alloc, block, size, al, &off) != 0) {
+        if (block >= 0) texsub_detach_locked(block);
+        pthread_mutex_unlock(&g_texsub_mu);
+        vkFreeMemory(d, mem, NULL);
+        return -1;
+    }
+    atomic_fetch_add_explicit(&g_texsub_async.sync_grow, 1, memory_order_relaxed);
+    texsub_claim_locked(block, off, size, 0, mem_out, off_out, block_out);
+    texsub_request_locked(type, al);
     pthread_mutex_unlock(&g_texsub_mu);
     return 0;
 }
@@ -1946,17 +1978,8 @@ static void texsub_free(VkDevice d, int block, VkDeviceSize off, VkDeviceSize si
         g_texsub.sub_free++;
         if (g_texsub.slabs[block].live_allocs == 0) {
             s2a_sub_reset_block(&g_texsub.alloc, block);
-            uint32_t idle = 0;
-            for (int i = 0; i < g_texsub.alloc.block_n; i++)
-                if (g_texsub.alloc.blocks[i].live && g_texsub.slabs[i].live_allocs == 0) idle++;
-            if (force_evict || idle > TEX_SUB_IDLE_KEEP) {
-                evict = g_texsub.slabs[block].mem;
-                g_texsub.slab_bytes -= g_texsub.slabs[block].size;
-                g_texsub.live_slabs--;
-                g_texsub.slab_freed++;
-                memset(&g_texsub.slabs[block], 0, sizeof g_texsub.slabs[block]);
-                s2a_sub_remove_block(&g_texsub.alloc, block);
-            }
+            if (force_evict || texsub_idle_locked() + texsub_reserved_locked() > TEX_SUB_IDLE_KEEP)
+                evict = texsub_detach_locked(block);
         }
     }
     pthread_mutex_unlock(&g_texsub_mu);
@@ -3973,6 +3996,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     atomic_store_explicit(&g_mirror_uploads, 0, memory_order_release);
     // 同步的会话管线已建好，避免与预热争用同一驱动缓存而延长 open。
     bcdec_prewarm_open();
+    texsub_open(g.d);
     g_open = 1;
     tex_stg_prewarm();   // 只在这里轻触；不放进首个游戏帧（nvk_stg_pretouch=0 可关闭）
     return rc(NVN_GPU_OK);
@@ -4082,6 +4106,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     g.close_active = 1;
     mirror_upload_close_locked();
     g.closing = 1;
+    atomic_store_explicit(&g_texsub_accepting, 0, memory_order_release);
     pthread_mutex_unlock(&g_mu);
     uint64_t deadline = add_sat(now_ns(), timeout_ns);
     if (!bcdec_stop_until(deadline)) {
@@ -4120,7 +4145,8 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     // ②③④ 等在途段 / 退休队列 / 并发 commit / 管线调用全部结束。
     pthread_mutex_lock(&g_mu);
     for (;;) {
-        if (!g.qhead && !g.busy && !g.rhead && g.commit_active == 0 && g.pipe_calls_active == 0 && !g.buf_creates_active) {
+        if (!g.qhead && !g.busy && !g.rhead && g.commit_active == 0 && g.pipe_calls_active == 0 && !g.buf_creates_active &&
+            g.tex_calls_active == 0) {
             wsi_close_locked();   // 在途段都完成了：还接着的面连同交换链一起收掉
             // 先销毁视图、放下其持有的底层缓冲引用，再由 worker 完成退休回调。
             while (g.pools) pool_destroy_locked(g.pools);
@@ -4132,7 +4158,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
         if (now >= deadline) {
             g.close_active = 0;
             pthread_mutex_unlock(&g_mu);
-            return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内未完成在途段 / 退休 / 提交 / 管线调用 / 缓冲创建（保留资源，可再调一次）");
+            return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内未完成在途段 / 退休 / 提交 / 管线调用 / 缓冲创建 / 贴图建图或备块（保留资源，可再调一次）");
         }
         struct timespec ts;
         deadline_after(&ts, deadline - now);
@@ -4145,6 +4171,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
         pthread_mutex_unlock(&g_mu);
         return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内驱动缓存仍在取数据（保留资源，可再调一次）");
     }
+    texsub_stop_worker();
     pthread_mutex_lock(&g_mu);
     g.stop = 1;
     pthread_cond_broadcast(&g_cv);
@@ -4230,6 +4257,8 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     g.texs = NULL;
     g_fbpool_n = 0; g_fbpool_bytes = 0;   // 池里的快照图都还挂在 g.texs 上，随下面一起销毁
     free(g_newimg); g_newimg = NULL; g_newimg_n = g_newimg_cap = 0;
+    texsub_report("close");
+    atomic_store_explicit(&g_texsub_worker.started, 0, memory_order_relaxed);
     texsub_log_summary("close");
     while (tx) {
         struct nvn_gpu_tex_s *tn = tx->all_next;
@@ -10599,12 +10628,10 @@ int nvn_gpu_tex_view_format_upgrade(nvn_gpu_tex t, uint32_t format, int attachme
     return !tex_fmt_allowed(t, wanted);
 }
 
-nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_gpu_err *err) {
+static nvn_gpu_rc tex_create_live(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_gpu_err *err) {
     const uint64_t tc_t0 = now_ns();
-    if (!session_accepting()) return fail(err, NVN_GPU_E_STOPPED, "会话正在关闭 / 未打开");
     if (!out) return fail(err, NVN_GPU_E_ARG, "out 为空");
     *out = NULL;
-    if (!g_open) return fail(err, NVN_GPU_E_STOPPED, "后端未打开");
     if (!d) return fail(err, NVN_GPU_E_ARG, "描述为空");
     if (d->host_w || d->host_h) return fail(err, NVN_GPU_E_UNSUPPORTED, "宽屏宿主尺寸（host_w/h）：本段未实现");
     uint32_t target = (uint32_t)d->d.target;
@@ -10820,7 +10847,7 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
         VkMemoryAllocateInfo exact = ai;
         exact.pNext = &dedicated;
         VkDeviceMemory memory;
-        if (vkAllocateMemory(g.d, &exact, NULL, &memory) == VK_SUCCESS) {
+        if (texsub_fg_allocate(g.d, &exact, &memory) == VK_SUCCESS) {
             t->memory = memory;
             t->memory_dedicated = 1;
             texsub_note_vk_alloc(1);
@@ -10842,7 +10869,7 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
         if (!t->memory && texmem_on()) t->memory = texmem_take(req.size, type, &t->mem_size);
         if (!t->memory) {
             VkDeviceMemory memory;
-            if (vkAllocateMemory(g.d, &ai, NULL, &memory) == VK_SUCCESS) {
+            if (texsub_fg_allocate(g.d, &ai, &memory) == VK_SUCCESS) {
                 t->memory = memory;
                 texsub_note_vk_alloc(0);
             }
@@ -10871,13 +10898,15 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
     }
     LIFE_ADD(2);
     pthread_mutex_lock(&g_mu);
-    if (!newimg_add_locked(t)) {
+    const int closing = g.closing;
+    if (closing || !newimg_add_locked(t)) {
         pthread_mutex_unlock(&g_mu);
         vkDestroyImageView(g.d, t->view, NULL);
         vkDestroyImage(g.d, t->image, NULL);
         tex_release_memory(g.d, t, 0, 0);
         free(t);
-        return fail(err, NVN_GPU_E_OOM, "待转布局表分配失败");
+        return closing ? fail(err, NVN_GPU_E_STOPPED, "会话正在关闭") :
+                         fail(err, NVN_GPU_E_OOM, "待转布局表分配失败");
     }
     t->all_next = g.texs;
     g.texs = t;
@@ -10889,6 +10918,13 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
       static int slowt = -1; if (slowt < 0) slowt = nvn_plat_flag("nvk_hitch_log", 0) != 0;
       if (slowt && dt > 3000000ull) { char b[160]; snprintf(b, sizeof b, "建贴图 %.1f 毫秒（%ux%u）", (double)dt / 1e6, d->d.width, d->d.height); nvn_plat_log(NVN_PLAT_LOG_INFO, "tex", b); } }
     return rc(NVN_GPU_OK);
+}
+
+nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_gpu_err *err) {
+    if (!tex_call_enter()) return fail(err, NVN_GPU_E_STOPPED, "会话正在关闭 / 未打开");
+    const nvn_gpu_rc result = tex_create_live(d, out, err);
+    tex_call_leave();
+    return result;
 }
 
 void nvn_gpu_tex_info_get(nvn_gpu_tex th, nvn_gpu_tex_info *out) {
