@@ -3757,6 +3757,7 @@
   "{0} · {1}（任务 {2}）": "{0} · {1} (tarea {2})",
   "{0}（任务 {1}）": "{0} (tarea {1})",
   "spaceOverride 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。": "spaceOverride solo acepta un booleano para tareas de compilación de Mac (build) y paquete de iPhone (ipa).",
+  "withoutShaders 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。": "withoutShaders solo acepta un booleano para tareas de compilación de Mac (build) y paquete de iPhone (ipa).",
   "followUp 仅支持打 iPhone 包（ipa）任务的布尔值。": "followUp solo acepta un booleano para tareas de paquete de iPhone (ipa).",
   "无效的任务标识。": "ID de tarea no válido.",
   "请选择完整的 S2Arm 源码目录，缺少：{0}": "Elige una carpeta de origen completa de S2Arm. Falta: {0}",

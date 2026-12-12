@@ -8320,6 +8320,10 @@
   "en": "spaceOverride only accepts a boolean for Mac build (build) and iPhone package (ipa) tasks."
  },
  {
+  "source": "withoutShaders 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。",
+  "en": "withoutShaders only accepts a boolean for Mac build (build) and iPhone package (ipa) tasks."
+ },
+ {
   "source": "followUp 仅支持打 iPhone 包（ipa）任务的布尔值。",
   "en": "followUp only accepts a boolean for iPhone package (ipa) tasks."
  },
