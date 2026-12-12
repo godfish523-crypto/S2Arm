@@ -756,6 +756,20 @@ def _linux_metal_ready():
     return True
 
 
+def no_shader_gate(run, target, allowed):
+    """Linux 出 iPhone / iPad 包、离线着色器没装好：开头就停（不解包、不让玩家白等），除非玩家明说不带着色器库也出（allowed）。
+    原先只在直连阶段打一行【黄】、照出缺库包（同 0.7.3 Windows 缺 Metal：玩家以为出好了，游戏里一路现编 7–9 帧）。
+    Windows 不走这里：缺 Metal 由启动器出包前的确认页告知、玩家自选（#3030），作业层照旧跳过直连库"""
+    if not LINUX or WIN or target == 'android' or _linux_metal_ready():
+        return
+    if not allowed:
+        raise Fail('这台电脑没装好离线着色器（Darling + Apple Metal Toolchain），出 iPhone / iPad 包编不了着色器库：'
+                   '在 S2Arm「设置 → 离线着色器」点「下载并安装离线着色器」，装好后重新出包。'
+                   '确实要不带着色器库出（游戏里首次遇到的画面现编、前几分钟会卡）：出包确认页选「仍然出包」，'
+                   '控制口请求带 withoutShaders: true，命令行加 --without-shaders')
+    run.say('【黄】离线着色器没装好，按玩家明确选择不带着色器库出包：游戏里首次遇到的画面现编、前几分钟会卡')
+
+
 def mac_targets():
     """目标表（pack/pso_targets.tsv）里 macOS 最新一个大版本的全部「出」架构 → (大版本, [架构])；表读不到 → (None, [])"""
     try:
@@ -1154,6 +1168,9 @@ def main(argv=None):
     ap.add_argument('--check', action='store_true'); ap.add_argument('--from-extract'); ap.add_argument('--events')
     ap.add_argument('--rt-shaders', metavar='DIR')   # 内部验证包：真机转储的着色器并进解包目录（put_rt）；不给 = 不带（缺省行为不变）
     ap.add_argument('--install', metavar='UDID'); ap.add_argument('--name'); ap.add_argument('--suffix'); ap.add_argument('--plumesign'); ap.add_argument('--devpush')
+    # Linux 没装好离线着色器（Darling + Apple Metal Toolchain）时，要玩家明说「不带着色器库也出」才出（12-11）：界面在确认页选「仍然出包」、
+    #   控制口带 withoutShaders、命令行给本参数（作业层把请求里的 withoutShaders 换成 S2A_NO_SHADER_LIB_OK=1 传下来）
+    ap.add_argument('--without-shaders', action='store_true')
     ap.add_argument('--patches', action='store_true')   # 维护方出包机道：解包后按真构建号取统一包的社区补丁（community_patches），同启动器作业层 patches.prepare
     a = ap.parse_args(argv)
     if a.install and a.target != 'ios': ap.error('--install 只用于 --target ios')
@@ -1184,6 +1201,7 @@ def main(argv=None):
     #   Metal 不是必需的：没有就这次不带着色器库（direct 里跳过），游戏里首次遇到的画面现编
     for n, _, why, *_ in bad: run.say(f'【黄】环境自检说缺 {n}：{why}（照做，到要用它的那步再看）')
     try:
+        no_shader_gate(run, a.target, a.without_shaders or os.environ.get('S2A_NO_SHADER_LIB_OK') == '1')
         x, tid, src_dir = from_extract(run, a.from_extract) if a.from_extract else unpack(run, a.source, a.title_id)
         if a.rt_shaders:
             if a.from_extract: raise Fail('--rt-shaders 不和 --from-extract 同用（那是别人的解包目录，不往里写）：把转储放进解包目录的 rt_shaders/')
