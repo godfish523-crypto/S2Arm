@@ -95,9 +95,23 @@ static int g_flag_ts_true = -1;   // 用例设：开关 nvk_ts_true（-1 = 缺�
 static int g_flag_report_ts_no_flush = -1;   // 用例设：开关 nvk_report_ts_no_flush（-1 = 缺省，同代码缺省：开）
 static int g_flag_clear_skip_zero = -1;   // 用例设：开关 nvk_clear_skip_zero（-1 = 缺省，同代码缺省：开）
 static int g_test_idle_split, g_test_split_override = -1;
+static int g_perf_diag_flag = 1, g_perf_hitch_flag;
+#ifdef S2A_TEST_REPLAY_PERF
+static unsigned g_same_env_reads;
+static _Atomic unsigned g_perf_writes;
+static int g_perf_bind_flag = -1, g_perf_drv_flag = -1;
+void rp_test_same_env_read(void) { g_same_env_reads++; }
+void rp_test_perf_write(void) { atomic_fetch_add_explicit(&g_perf_writes, 1, memory_order_relaxed); }
+#endif
 int nvn_plat_flag(const char *name, int dflt) {
     if (g_test_split_override >= 0 && !strcmp(name, "nvk_split")) return g_test_split_override;
     if (g_test_idle_split && !strcmp(name, "nvk_split_idle")) return 1;
+    if (!strcmp(name, "nvk_diag")) return g_perf_diag_flag;
+    if (!strcmp(name, "nvk_hitch_log")) return g_perf_hitch_flag;
+#ifdef S2A_TEST_REPLAY_PERF
+    if (!strcmp(name, "nvk_bind_fast") && g_perf_bind_flag >= 0) return g_perf_bind_flag;
+    if (!strcmp(name, "nvk_drv_memo") && g_perf_drv_flag >= 0) return g_perf_drv_flag;
+#endif
     if (!strcmp(name, "nvk_ds_none")) return g_flag_ds_none < 0 ? dflt : g_flag_ds_none;
     if (!strcmp(name, "nvk_bindless_inc_sync")) return g_flag_bindless_inc < 0 ? dflt : g_flag_bindless_inc;
 #ifdef S2A_TEST_TREG_SCRUB
@@ -1421,6 +1435,72 @@ static void t_prog_read_mask(void) {
     CHECK(p.read_mask[1][0] == (UINT64_C(1) << 0) && p.read_mask[1][1] == 0);
     CHECK(p.read_mask[2][0] == 0 && p.read_mask[2][1] == (UINT64_C(1) << 5));
     CHECK(p.read_mask[3][0] == 0 && p.read_mask[3][1] == 0 && p.read_mask[4][0] == 0 && p.read_mask[4][1] == 0);
+}
+
+// 前置直接映射备忘（rp_entry.c pool_tls.l2）：16 格 MRU 之前先 1 次探测，命中不再扫 MRU。
+// 填池的散列格刻意避开目标池那一格（同格会被覆盖，测的就不是前置命中了）。
+static unsigned pool_l2_slot_test(uint64_t a) { return (unsigned)(((a >> 12) * UINT64_C(0x9E3779B97F4A7C15)) >> 55) & 511u; }
+static void t_pool_l2_memo(void) {
+    extern uint64_t rp_pool_l2_hits(void);
+    static uint8_t arena[1 << 20];
+    const int n0 = rp_pool_count();
+    const uint64_t base = (uint64_t)(uintptr_t)arena;
+    const unsigned tgt = pool_l2_slot_test(base + 0x10);
+    uint64_t fill[24]; int nf = 0;
+    for (uint64_t off = 0x4000; off + 0x400 <= sizeof arena && nf < 20; off += 0x4000)
+        if (pool_l2_slot_test(base + off) != tgt) fill[nf++] = base + off;
+    CHECK(nf == 20);
+    nvn_be_pool_add(arena, 0x400);
+    for (int i = 0; i < nf; i++) nvn_be_pool_add((const void *)(uintptr_t)fill[i], 0x400);
+    const uint8_t *m = NULL; uint64_t n = 0;
+    CHECK(rp_pool_find(base + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == base && n == 0x400);   // 暖目标池（同时填前置直接映射）
+    CHECK(rp_pool_find(fill[0] + 8, 0x10, NULL, NULL) == 1);   // 只把全局单格换成别的池，目标仍在 16 格 MRU 里
+    const uint64_t l2_warm = rp_pool_l2_hits();
+    CHECK(rp_pool_find(base + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == base && n == 0x400);
+    CHECK(rp_pool_l2_hits() == l2_warm + 1);   // 前置直接映射先答（仍先扫 MRU 时这里红）
+    for (int i = 0; i < nf; i++) CHECK(rp_pool_find(fill[i] + 8, 0x10, NULL, NULL) == 1);                 // 挤掉 16 格 MRU
+    const uint64_t l2_0 = rp_pool_l2_hits();
+    m = NULL; n = 0;
+    CHECK(rp_pool_find(base + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == base && n == 0x400);
+    CHECK(rp_pool_l2_hits() > l2_0);   // 从第二级答出（L2 被撤掉 / 写坏时这里红）
+    for (int i = 0; i < nf; i++) nvn_be_pool_del((const void *)(uintptr_t)fill[i]);
+    nvn_be_pool_del(arena);
+    CHECK(rp_pool_count() == n0);
+}
+
+// 前置直接映射的可答区间守卫（pool_find_memo 里 l2 探测的 addr >= d->lo / addr < d->lim）：直接映射散列只看
+// addr >> 12，两个守卫要能被单测杀死，查询就得落在「同一 4 KiB 页、却分属不同池」的地址上。这里把外层池、
+// 嵌套小池、紧接在后的池排进同一页：外层池条目暖进直接映射格后，页内低于下界 / 高于上界的地址都必须被挡住。
+static uint8_t g_l2b_arena[1 << 20] __attribute__((aligned(0x1000)));
+static void t_pool_l2_bounds(void) {
+    extern uint64_t rp_pool_l2_hits(void);
+    const int n0 = rp_pool_count();
+    const uint64_t B = (uint64_t)(uintptr_t)g_l2b_arena;
+    const uint64_t BIG = 1u << 20, SMALL = 0x100, IN_SMALL = 0x10000, AFTER = 0x10200;
+    CHECK(pool_l2_slot_test(B + 0x10080) == pool_l2_slot_test(B + 0x10180) &&
+          pool_l2_slot_test(B + AFTER + 0x80) == pool_l2_slot_test(B + 0x10180));   // 前提：页内三个地址同格
+    nvn_be_pool_add(g_l2b_arena, BIG);                                   // 外层池，覆盖整块
+    nvn_be_pool_add((const void *)(uintptr_t)(B + IN_SMALL), SMALL);     // 嵌套在小池尾之前
+    nvn_be_pool_add((const void *)(uintptr_t)(B + AFTER), SMALL);        // 紧接其后：外层池条目的可答上界就是它的起点
+    const uint8_t *m = NULL; uint64_t n = 0;
+    // 暖外层池的条目：越过后一个池的起点之前、还在同一页。锁内二分答外层池，可答区间 [0x10100, 0x10200)
+    CHECK(rp_pool_find(B + 0x10180, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
+    // 先查外层池里另一页的地址，把本线程单格（rp_entry.c pool_tls.last）换成别的条目：下一次同址查找才落到直接映射这一级
+    CHECK(pool_l2_slot_test(B + 0x40000) != pool_l2_slot_test(B + 0x10180));
+    CHECK(rp_pool_find(B + 0x40000, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
+    const uint64_t l2a = rp_pool_l2_hits();
+    CHECK(rp_pool_find(B + 0x10180, 0x10, NULL, NULL) == 1);
+    CHECK(rp_pool_l2_hits() == l2a + 1);                                 // 直接映射格确实拿着外层池的条目
+    // 上界：越过 0x10200 的同页地址，不能由外层池的条目答（那条目的区间到 0x10200 为止）
+    CHECK(rp_pool_find(B + AFTER + 0x80, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + AFTER && n == SMALL);
+    // 重新暖回外层池的条目（MRU 里那条还在，命中时写回直接映射格）
+    CHECK(rp_pool_find(B + 0x10180, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
+    // 下界：小池里的同页地址，低于外层池条目的下界 0x10100，不能由它答
+    CHECK(rp_pool_find(B + 0x10080, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + IN_SMALL && n == SMALL);
+    nvn_be_pool_del((const void *)(uintptr_t)(B + AFTER));
+    nvn_be_pool_del((const void *)(uintptr_t)(B + IN_SMALL));
+    nvn_be_pool_del(g_l2b_arena);
+    CHECK(rp_pool_count() == n0);
 }
 
 // ---------- 嵌套池：一个池的存储落在另一个池的区间里（#1345） ----------
@@ -13799,7 +13879,60 @@ static void t_frec_img_diff(void) {
     CHECK(rp_frec_img_diff(px, rec, 4, 2, out, &bad, &sumd, box) == 0 && bad == 0 && sumd == 0 && box[2] == 0 && box[3] == 0);
 }
 
+#ifdef S2A_TEST_REPLAY_PERF
+static void t_perf_gate(void) {
+    uint64_t pf[RP_PERF_N], fr[RP_FR_N];
+    struct { int diag, hitch; uint64_t total, frame; } cases[] = {
+        {0, 0, 0, 0}, {1, 0, 7, 0}, {1, 1, 7, 7}, {0, 1, 0, 7}, {0, 0, 0, 0}, {5, 0, 7, 0},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        g_perf_diag_flag = cases[i].diag;
+        g_perf_hitch_flag = cases[i].hitch;
+        nvn_be_sub_begin();
+        rp_perf_take(pf);
+        rp_fr_perf_take(fr);
+        atomic_store_explicit(&g_perf_writes, 0, memory_order_relaxed);
+        rp_perf_add(RP_PERF_D_DRAW, 7);
+        rp_perf_take(pf);
+        rp_fr_perf_take(fr);
+        const unsigned writes = atomic_load_explicit(&g_perf_writes, memory_order_relaxed);
+        printf("perf gate[%zu]: diag=%d hitch=%d total=%llu frame=%llu window writes=%u\n", i,
+               cases[i].diag, cases[i].hitch, (unsigned long long)pf[RP_PERF_D_DRAW], (unsigned long long)fr[RP_FR_DRAW], writes);
+        CHECK(pf[RP_PERF_D_DRAW] == cases[i].total);
+        CHECK(fr[RP_FR_DRAW] == cases[i].frame);
+        CHECK(writes == (cases[i].diag != 0));
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+    }
+    // 帧回放独立于诊断属性，下一次边界读属性也不能撤掉它的采集许可。
+    g_perf_diag_flag = 0;
+    CHECK(!rp_perf_refresh());
+    rp_perf_take(pf);
+    rp_perf_replay(1);
+    CHECK(!rp_perf_refresh());
+    rp_perf_add(RP_PERF_D_DRAW, 11);
+    rp_perf_take(pf);
+    CHECK(pf[RP_PERF_D_DRAW] == 11);
+    rp_perf_replay(0);
+    rp_perf_add(RP_PERF_D_DRAW, 13);
+    rp_perf_take(pf);
+    CHECK(pf[RP_PERF_D_DRAW] == 0);
+    g_perf_diag_flag = 1;
+}
+static void t_perf_draw_flags(void) {
+    int rp_test_draw_flag(int drv_memo);
+    g_perf_bind_flag = 1; g_perf_drv_flag = 0;
+    for (int i = 0; i < 256; i++) { rp_test_draw_flag(0); rp_test_draw_flag(1); }
+    CHECK(rp_test_draw_flag(0) == 1 && rp_test_draw_flag(1) == 0);
+    g_perf_bind_flag = 0; g_perf_drv_flag = 1;
+    for (int i = 0; i < 256; i++) { rp_test_draw_flag(0); rp_test_draw_flag(1); }
+    CHECK(rp_test_draw_flag(0) == 0 && rp_test_draw_flag(1) == 1);
+    g_perf_bind_flag = g_perf_drv_flag = -1;
+}
+#endif
+
 int main(int argc, char **argv) {
+    rp_perf_refresh();
     if (argc == 2 && !strcmp(argv[1], "--pass-store-order")) {
 #ifdef S2A_TEST_STORE_ORDER
         t_pass_store_facts();
@@ -13820,6 +13953,25 @@ int main(int argc, char **argv) {
         printf("split %s: %d checks, %d failures\n", idle ? "idle" : "draws", g_checks, g_fail);
         return g_fail != 0;
     }
+#ifdef S2A_TEST_REPLAY_PERF
+    if (argc == 2 && !strcmp(argv[1], "--perf-gates")) {
+        t_perf_gate();
+        extern int rp_draw_same_force;
+        rp_draw_same_force = 0;
+        g_same_env_reads = 0;
+        t_draw();
+        printf("draw_same=0: %u environment reads\n", g_same_env_reads);
+        CHECK(g_same_env_reads == 0);
+        rp_draw_same_force = 2;
+        t_draw();
+        printf("draw_same=2: %u environment reads\n", g_same_env_reads);
+        CHECK(g_same_env_reads > 0);
+        rp_draw_same_force = -1;
+        t_perf_draw_flags();
+        printf("perf gates: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
+#endif
 #ifdef S2A_GPU_LAND_TEST
     if (argc == 2 && !strcmp(argv[1], "--land-missing-write")) {
         for (int i = 0; i < 2; i++) for (int split = 0; split < 2; split++) t_missing_mixed_write(i, split);
@@ -13972,6 +14124,8 @@ int main(int argc, char **argv) {
     t_sb_len_memo_noepoch();
 #endif
     t_prog_read_mask();
+    t_pool_l2_memo();
+    t_pool_l2_bounds();
     t_pool_nested();
     t_tex_init_registers_only();
     t_alias();

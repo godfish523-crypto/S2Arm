@@ -1909,13 +1909,18 @@ static void ubop_past_end_note(const struct rp_prog *pg, int pi, uint32_t i, con
 //   nvk_bind_fast：同一段里同程序 / 同 base_instance / 参数没变时整组沿用上一笔的绑定，不重建；
 //   nvk_drv_memo：驱动段（DRV0 / DRV2）暂存按内容命中，不重复落 2.5 KB / 0.29 KB。
 // 每 256 次重读一次，照后端 nvk_desc_memo 的读法。
-static int flag_read(const char *name) {
-    static struct { const char *n; int v; } f[4]; static int nf, k;
-    if (!(++k & 255)) { for (int i = 0; i < nf; i++) f[i].v = -1; }
-    for (int i = 0; i < nf; i++) if (!strcmp(f[i].n, name)) { if (f[i].v < 0) f[i].v = nvn_plat_flag(name, 1) != 0; return f[i].v; }
-    if (nf < 4) { f[nf].n = name; f[nf].v = nvn_plat_flag(name, 1) != 0; return f[nf++].v; }
-    return nvn_plat_flag(name, 1) != 0;
+enum draw_flag { DRAW_BIND_FAST, DRAW_DRV_MEMO, DRAW_FLAG_COUNT };
+static int flag_read(enum draw_flag flag) {
+    static const char *const names[DRAW_FLAG_COUNT] = {[DRAW_BIND_FAST] = "nvk_bind_fast", [DRAW_DRV_MEMO] = "nvk_drv_memo"};
+    static int cached[DRAW_FLAG_COUNT] = {[DRAW_BIND_FAST] = -1, [DRAW_DRV_MEMO] = -1};
+    static unsigned k;
+    if (!(++k & 255)) for (int i = 0; i < DRAW_FLAG_COUNT; i++) cached[i] = -1;
+    if (cached[flag] < 0) cached[flag] = nvn_plat_flag(names[flag], 1) != 0;
+    return cached[flag];
 }
+#ifdef S2A_TEST_REPLAY_PERF
+int rp_test_draw_flag(int drv_memo) { return flag_read(drv_memo ? DRAW_DRV_MEMO : DRAW_BIND_FAST); }
+#endif
 
 // B1 快路的前置检查：这个阶段的布局里有没有「每笔都必须在本笔重做」的项。
 //   · 可写存储缓冲：每笔要 rp_post_gpu_write 登记 GPU 写回，跳过就不回写了；
@@ -2072,7 +2077,7 @@ static inline int bind_drv0(struct rp_rec *R, nvn_gpu_cmd c, int st, uint32_t ba
         memcpy(k.dim, g_disp_dim, sizeof g_disp_dim);
         k.dim[3] = 0;
     }
-    if (cacheable && flag_read("nvk_drv_memo") && drv0_lookup(&k, sl)) {   // 同一段里内容相同：复用上次那片
+    if (cacheable && flag_read(DRAW_DRV_MEMO) && drv0_lookup(&k, sl)) {   // 同一段里内容相同：复用上次那片
         rp_perf_add(RP_PERF_BIND_SLICE_HIT, 1);
         o->u.b.buf = sl->buf; o->u.b.off = sl->off; o->u.b.len = DRV0_BYTES; return 1;
     }
@@ -2087,7 +2092,7 @@ static inline int bind_drv0(struct rp_rec *R, nvn_gpu_cmd c, int st, uint32_t ba
             uint64_t a = sb->addr; uint32_t sz = (uint32_t)sb->size; memcpy(sl->cpu + k_drv0_base[st] + 16 * r, &a, 8); memcpy(sl->cpu + k_drv0_base[st] + 16 * r + 8, &sz, 4); }
         float max_point = 2047.0f; memcpy(sl->cpu + 0x610, &max_point, 4); memcpy(sl->cpu + 0x644, &base_instance, 4);
     }
-    if (cacheable && flag_read("nvk_drv_memo")) drv0_store(&k, sl);
+    if (cacheable && flag_read(DRAW_DRV_MEMO)) drv0_store(&k, sl);
     o->u.b.buf = sl->buf; o->u.b.off = sl->off; o->u.b.len = DRV0_BYTES; if (btm) g_bt[3] += dt_now() - drv0_t0; return 1;
 }
 
@@ -2100,7 +2105,7 @@ static __attribute__((noinline)) int bind_drv2(nvn_gpu_cmd c, int st, nvn_gpu_bi
     for (int r = 0; r < 41; r++) k.h[r] = rp_S.tex[st][r];
     for (int r = 0; r < 8; r++) k.img[r] = rp_S.img[st][r];
     for (int r = 0; r < 128; r++) { k.sep[r] = rp_S.tex[st][128 + r]; k.samp[r] = rp_S.samp[st][r]; }
-    if (flag_read("nvk_drv_memo") && drv2_lookup(&k, sl)) {
+    if (flag_read(DRAW_DRV_MEMO) && drv2_lookup(&k, sl)) {
         rp_perf_add(RP_PERF_BIND_SLICE_HIT, 1);
         o->u.b.buf = sl->buf; o->u.b.off = sl->off; o->u.b.len = DRV2_BYTES; return 1;
     }
@@ -2112,7 +2117,7 @@ static __attribute__((noinline)) int bind_drv2(nvn_gpu_cmd c, int st, nvn_gpu_bi
     }
     for (int r = 0; r < 128; r++) { uint32_t v = (uint32_t)k.sep[r]; memcpy(sl->cpu + C2_SEPTEX + 8 * r, &v, 4); }
     for (int r = 0; r < 128; r++) { uint32_t v = (uint32_t)k.samp[r]; memcpy(sl->cpu + C2_SAMP + 8 * r, &v, 4); }
-    if (flag_read("nvk_drv_memo")) drv2_store(&k, sl);
+    if (flag_read(DRAW_DRV_MEMO)) drv2_store(&k, sl);
     o->u.b.buf = sl->buf; o->u.b.off = sl->off; o->u.b.len = DRV2_BYTES; return 1;
 }
 
@@ -2147,7 +2152,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
     // 描述符组在 Vulkan 里也不随管线对象失效，只有布局不兼容才必须重发。真机上一帧 383 次换管线、程序却没变，
     // 全被这条挡掉了（读数见「分时（绑定）」行）。
     const int patch_ubo = keep && rp_args_ubo[st];
-    if (keep && !patch_ubo && flag_read("nvk_bind_fast")) {
+    if (keep && !patch_ubo && flag_read(DRAW_BIND_FAST)) {
         if (fast_items_ok(R, pg, pi, st, tv, ts)) { if (g_pipe_set) rp_perf_add(RP_PERF_KEEP_F_PIPESET, 1); rp_perf_add(RP_PERF_BIND_FAST, 1); return 1; }
         rp_perf_add(RP_PERF_KEEP_F_ITEMS, 1);
     }

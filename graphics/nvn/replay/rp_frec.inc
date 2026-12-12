@@ -806,8 +806,7 @@ static int play_sources(uint32_t *ok) {
 static uint64_t play_hash(const uint8_t *p, size_t n) { uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; } return h; }
 
 static uint64_t play_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
-int nvn_frec_play_maybe(void) {
-    if (!nvn_plat_flag("nvk_frec_play", 0)) return 0;
+static int frec_play(void) {
     const char *root = nvn_plat_dir(NVN_PLAT_DIR_CACHE);
     if (!root || !*root) return play_red("没有缓存目录");
     char p[1200], name[256] = "";
@@ -952,4 +951,12 @@ int nvn_frec_play_maybe(void) {
     fclose(sf);
     snprintf(m, sizeof m, "帧回放：%d 遍出图摘要%s", N, same ? "逐遍相同" : "【不同】（同一帧放几遍结果不一样：有跨遍状态没恢复或不确定性）"); play_log(m);
     return 1;
+}
+
+int nvn_frec_play_maybe(void) {
+    if (!nvn_plat_flag("nvk_frec_play", 0)) return 0;
+    rp_perf_replay(1);
+    const int rc = frec_play();
+    rp_perf_replay(0);
+    return rc;
 }
