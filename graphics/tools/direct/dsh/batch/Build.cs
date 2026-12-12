@@ -665,6 +665,11 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
                 if (vin) VinOne(h.Keys); else OneBatch(h.Keys);
                 return;
             }
+            if (h.Mtl.TryGetValue("ios", out var iosKey) && libs.ContainsKey("ios"))   // 拿来的这份 iOS 库在仓里的键：发布打包后同样换成指向本次产物的引用（Metal.Packed）
+            {
+                if (vin) { foreach (var k in h.Keys) foreach (var m in Group(k)) Metal.IosKeys[m + "_bv"] = iosKey; }
+                else Metal.IosKeys[h.Name] = iosKey;
+            }
             if (vin) { foreach (var (t, sd) in tg) foreach (var k in h.Keys) foreach (var m in Group(k)) sd.Put(m + "_bv.metallib", libs[t]); vinBuilt[string.Join(',', h.Keys)] = true; Count("vin reused batches"); Count("vin reused keys", h.Keys.Count); return; }
             foreach (var (t, sd) in tg) sd.Put(h.Name + ".metallib", libs[t]);
             Put(h.Keys, h.Name); Count("unity reused batches"); Count("unity reused keys", h.Keys.Count);
@@ -876,7 +881,9 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         if (IosOut != null && Publish != null)
         {
             var w = new StringWriter();
+            if (Publish == "ios") { Metal.RefDir = Metal.FinalDir(Path.GetFullPath(IosOut)); LibPack.OnPacked = Metal.Packed; }
             var err = LibPack.Publish(MAC.All, IOS?.All, NoMac, Publish, IosOut, Chain, w, sourcesDone, GuestIn);
+            if (Metal.RefDir != null) Say($"library refs: {Metal.RefsWritten} store entries now point at the published library");
             foreach (var l in w.ToString().Split('\n').Where(l => l.Length > 0)) Say(l);
             if (err != null) { Say(err); return 1; }
         }
@@ -1607,9 +1614,52 @@ static partial class Metal
     public static byte[] Cached(string target, string key)
     {
         var e = key != null && key.StartsWith("mtl/" + target + "/", StringComparison.Ordinal) ? Store.Get(key) : null;
-        if (e == null || !e.TryGetValue("lib", out var lib)) return null;
+        var lib = LibOf(e); if (lib == null) return null;
         St.AddOrUpdate(target + " reused", 1, (_, v) => v + 1); KeepSrc(target, lib, e.GetValueOrDefault("src")); return lib;
     }
+
+    // ---- 缓存仓的库换成「指向产物」（12-11 Windows 出 iOS 包峰值 c）----
+    //   编译时照旧把库存进缓存仓（出包中途失败重跑时不用重编）；发布打包每写进 pak 一段，就把这份库在仓里的条目换成小引用
+    //   「产物库目录 \t 分片号 \t 偏移 \t 长度 \t sha256」，库字节不再在「缓存仓 + 产物」两份并存。之后同链号重出按键命中时从上次产物的 pak 取字节、
+    //   核 sha256：分片被删 / 半截 / 被覆盖（上次打包写到一半失败、或之后换成了别的库）一律当没命中、照常重编（不猜）。
+    //   产物库目录写最终位置：出库写在 <输出>.stage.<进程号>/b-<链>，direct_lib 收尾换进 <输出>/b-<链>，引用按换进之后的位置记。
+    //   手机出包（SrcDir 设了：条目里还要带源码给管线段存件）不换
+    /// <summary>iOS 库名（不带 .metallib）→ 这次编 / 命中的缓存仓键</summary>
+    internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> IosKeys = new(StringComparer.Ordinal);
+    /// <summary>发布的产物库目录（最终位置）；null = 不换引用</summary>
+    internal static string RefDir;
+    /// <summary>单测负对照：false = 取引用时不核 sha256（应能读到坏字节）</summary>
+    internal static bool RefCheck = Environment.GetEnvironmentVariable("S2A_LIBREF_NOCHECK") != "1";
+    internal static string FinalDir(string dir) => System.Text.RegularExpressions.Regex.Replace(dir, @"\.stage\.\d+(?=[/\\]|$)", "");
+    static byte[] LibOf(Dictionary<string, byte[]> e)
+    {
+        if (e == null) return null;
+        if (e.TryGetValue("lib", out var lib)) return lib;
+        return e.TryGetValue("ref", out var r) ? ReadRef(Encoding.UTF8.GetString(r)) : null;
+    }
+    static byte[] ReadRef(string r)
+    {
+        var c = r.Split('\t'); if (c.Length != 5) return null;
+        try
+        {
+            using var f = File.OpenRead(Path.Combine(c[0], $"lib.{int.Parse(c[1]):D3}.pak"));
+            long off = long.Parse(c[2]); int len = int.Parse(c[3]);
+            if (off + len > f.Length) return null;   // 分片半截（写到一半失败 / 换成了更短的）
+            f.Seek(off, SeekOrigin.Begin); var b = new byte[len]; f.ReadExactly(b);
+            if (RefCheck && !string.Equals(Convert.ToHexString(SHA256.HashData(b)), c[4], StringComparison.OrdinalIgnoreCase)) return null;   // 被覆盖 / 不是这份
+            return b;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException) { return null; }
+    }
+    /// <summary>发布打包写进 pak 的一段（LibPack.OnPacked）：是本次编 / 命中的 iOS 库就把仓里的条目换成引用</summary>
+    internal static void Packed(string name, int shard, long off, int len, string sha)
+    {
+        if (RefDir == null || SrcDir != null || !name.EndsWith(".metallib", StringComparison.Ordinal)) return;
+        if (!IosKeys.TryGetValue(name[..^".metallib".Length], out var key)) return;
+        Store.Put(key, new Dictionary<string, byte[]> { ["ref"] = Encoding.UTF8.GetBytes($"{RefDir}\t{shard}\t{off}\t{len}\t{sha}") });
+        Interlocked.Increment(ref RefsWritten);
+    }
+    internal static int RefsWritten;
     /// <summary>源码存件目录（手机出包管线段；null = 不存）：DshApi 每次出库开头从宿主取（ios/onphone_pack_shader.h s2a_onphone_shader_capture_dir）</summary>
     internal static string SrcDir;
     /// <summary>iOS 库的 MSL 源写成 SrcDir/&lt;sha256(库字节)&gt;.metal（已有不重写）。按库字节内容寻址：批库（库名是批名、各键 _b 只是别名）、
@@ -1639,7 +1689,10 @@ static partial class Metal
         string kSrc = Key(new byte[] { 0 }), kNamed = null;
         key = kSrc; var hit = Store.Get(kSrc);
         if (hit == null) { kNamed = Key(Encoding.UTF8.GetBytes("\0" + name + "\0")); key = kNamed; hit = Store.Get(kNamed); }
-        if (hit != null) { St.AddOrUpdate(target + " reused", 1, (_, v) => v + 1); KeepSrc(target, hit["lib"], src); return hit["lib"]; }   // 命中：键含源码摘要，src 就是这份库的源码
+        var hitLib = LibOf(hit);
+        if (hitLib == null && hit != null && kNamed == null) { kNamed = Key(Encoding.UTF8.GetBytes("\0" + name + "\0")); key = kNamed; hitLib = LibOf(Store.Get(kNamed)); }   // 源码键的引用坏了：再看带名键
+        if (hitLib != null) { St.AddOrUpdate(target + " reused", 1, (_, v) => v + 1); if (target == "ios") IosKeys[name] = key; KeepSrc(target, hitLib, src); return hitLib; }
+        if (hit != null) key = kSrc;   // 引用失效：当没命中，照常编、按源码键重新入仓   // 命中：键含源码摘要，src 就是这份库的源码
         Gate.Wait(); long bud = TakeBudget(src.Length, batch);
         var sw = Stopwatch.StartNew();
         try
@@ -1660,6 +1713,7 @@ static partial class Metal
             var files = new Dictionary<string, byte[]> { ["lib"] = data };
             if (SrcDir != null && target == "ios") files["src"] = src;
             Store.Put(key, files);
+            if (target == "ios") IosKeys[name] = key;
             KeepSrc(target, data, src); Interlocked.Add(ref StTicks, Stopwatch.GetTimestamp() - s0);
             St.AddOrUpdate(target + " compiled", 1, (_, v) => v + 1); Times.Add((sw.Elapsed.TotalSeconds, target, src.Length));
             return data;
