@@ -543,7 +543,7 @@ static NSString *bg_seed_key(const char *h) {
     if (n1 == 18 && !strcmp(k[1] + 16, "_b")) k[1][16] = 0, n1 = 16;
     return n0 == 16 && n1 == 16 ? [NSString stringWithFormat:@"%s\t%s", k[0], k[1]].uppercaseString : nil;
 }
-// 编的先后（12-11 首遇先后）：开局标记 F 行（「F\t<键>\t<第一次用到的帧号>」，pso_seed / nvn_mtl.m warm_front_apply）按帧号排最前——开局要用的先编；
+// 编的先后（12-11 首遇先后，按片元源码分组，见 bg_run_locked）：开局标记 F 行（「F\t<键>\t<第一次用到的帧号>」，pso_seed / nvn_mtl.m warm_front_apply）按帧号排最前——开局要用的先编；
 //   其余 R 行按它在各种子表里第一次出现的先后（名次 = 1e9 + 序号，排在全部 F 行之后）。同一对取最小名次。*seq：跨文件累计的 R 行序号
 static void bg_seed_rank(NSString *f, NSMutableDictionary<NSString *, NSNumber *> *rank, long long *seq) {
     NSData *d = [NSData dataWithContentsOfFile:f options:NSDataReadingMappedIfSafe error:nil];
@@ -586,8 +586,16 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, int (*yield)(vo
         NSMutableArray<NSArray<NSString *> *> *first = [NSMutableArray array], *rest = [NSMutableArray array];
         for (NSArray<NSString *> *c in rows)
             [(rank[[NSString stringWithFormat:@"%@\t%@", c[0], c[1]].uppercaseString] ? first : rest) addObject:c];
-        [first sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSArray<NSString *> *x, NSArray<NSString *> *y) {   // 种子对按名次（首遇先后），同名次保清单原序
-            long long a = rank[[NSString stringWithFormat:@"%@\t%@", x[0], x[1]].uppercaseString].longLongValue, b = rank[[NSString stringWithFormat:@"%@\t%@", y[0], y[1]].uppercaseString].longLongValue;
+        // 种子对按片元源码分组：组按组内最小名次（首遇先后）排，组内按名次——片元源码是整段批库（约 0.5 MB），每路单槽缓存，
+        //   相邻两对换片元就要重编一次；严格按名次排几乎每对都换（12-11 实机出包内编 6 路 301 秒只编 589 对，每对 3 秒），分组后同组只编一次
+        long long (^rk)(NSArray<NSString *> *) = ^long long (NSArray<NSString *> *c) { return rank[[NSString stringWithFormat:@"%@\t%@", c[0], c[1]].uppercaseString].longLongValue; };
+        NSMutableDictionary<NSString *, NSNumber *> *gmin = [NSMutableDictionary dictionary];
+        for (NSArray<NSString *> *c in first) { long long r = rk(c); NSNumber *o = gmin[c[5]]; if (!o || r < o.longLongValue) gmin[c[5]] = @(r); }
+        [first sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSArray<NSString *> *x, NSArray<NSString *> *y) {   // 同名次保清单原序
+            long long gx = gmin[x[5]].longLongValue, gy = gmin[y[5]].longLongValue;
+            if (gx != gy) return gx < gy ? NSOrderedAscending : NSOrderedDescending;
+            if (![x[5] isEqualToString:y[5]]) return [x[5] compare:y[5]];   // 两组最小名次相同：按片元源码定个先后，不让两组交错
+            long long a = rk(x), b = rk(y);
             return a < b ? NSOrderedAscending : a > b ? NSOrderedDescending : NSOrderedSame; }];
         NSUInteger nseed = first.count; [first addObjectsFromArray:rest];
         NSString *src = [bg stringByAppendingPathComponent:@"src"];

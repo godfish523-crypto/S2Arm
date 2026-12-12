@@ -270,6 +270,21 @@ print('inpack_prog', len(pp) >= 2 and all(len(r) == 4 and r[1] == '直连库·�
 why = ctypes.create_string_buffer(400); L.s2a_onphone_inpack_lanes.restype = ctypes.c_long; L.s2a_onphone_inpack_lanes.argtypes = [c, n]
 ln = L.s2a_onphone_inpack_lanes(why, ctypes.c_size_t(len(why)))
 print('inpack_lanes', 1 <= ln <= os.cpu_count(), ln, why.value.decode(errors='replace')[:200])
+# ⑭ 分组：种子对按片元源码成组、组按组内最小名次、组内按名次（片元单槽缓存，相邻换片元就重编一次）。
+#   片元 A = FF（main0）、B = F2（sAA_main0）；种子 F 行：X1（A）帧 1、Y1（B）帧 2、X2（A）帧 3 → 期望 X1 → X2 → Y1，1 路片元库编 2 次（严格按名次 X1 Y1 X2 要 3 次）
+gd = os.path.join(T, 'grp', 'direct', 'pipelines.ios26'); os.makedirs(os.path.join(gd, '.bg', 'src'))
+for b in (VF, FF, F2): open(os.path.join(gd, '.bg', 'src', sh(b) + '.metal'), 'wb').write(b)
+X1, Y1, X2 = '%016X' % 0xF1, '%016X' % 0xF2, '%016X' % 0xF3
+grows = [(X1, FK, 'main0_d', 'main0', sh(VF), sh(FF)), (Y1, K2A, 'main0_d', 'sAA_main0', sh(VF), sh(F2)), (X2, FK, 'main0_d', 'main0', sh(VF), sh(FF))]
+open(os.path.join(gd, '.bg', 'plan.tsv'), 'w').write('# 表头\n' + ''.join('\t'.join(r) + '\n' for r in grows))
+gk = lambda v, f: (pad(v) + pad(f) + b'\1' * 40).hex()
+open(os.path.join(T, 'grp', 'direct', 'pso_manifest.tsv'), 'w').write(f'F\t{gk(X1, FK)}\t1\nF\t{gk(Y1, K2A)}\t2\nF\t{gk(X2, FK)}\t3\n')
+gout = lambda v, f: os.path.join(gd, 'p' + hashlib.sha256(f'{v}_b\t{f}_b\tmain0_d'.encode()).hexdigest()[:40] + '.mtl4archive.lzfse')
+os.environ['S2A_PROGRESS'] = os.path.join(T, 'grp', 'progress.tsv')
+g1 = L.s2a_onphone_pipelines_inpack(gd.encode(), YF(), sm, ctypes.c_size_t(len(sm)))
+gm = [os.stat(gout(v, f)).st_mtime_ns if os.path.isfile(gout(v, f)) else 0 for v, f in ((X1, FK), (X2, FK), (Y1, K2A))]
+gst = json.load(open(os.path.join(gd, 'bg_stats.json'))) if os.path.isfile(os.path.join(gd, 'bg_stats.json')) else {}
+print('inpack_group', g1 == 0 and all(gm) and gm[0] < gm[1] < gm[2] and (gst.get('step') or {}).get('fs_lib_n') == 2, g1, gm, (gst.get('step') or {}).get('fs_lib_n'))
 del os.environ['S2A_BG_LANES'], os.environ['S2A_PROGRESS']
 
 # 压缩件解压后应是归档（前 4 字节不是 lzfse 流的块头，而是解开的归档）
@@ -317,6 +332,7 @@ ck "⑭ 出包内编让路：问到第 3 对就让 → 退 4、只出首遇在�
 ck "⑭ 再调接着编完：P3 → P2 → P1 → P0（F 行按帧号、再 R 行先后、再其余），种子在前 3、新编 2、已有 2、.bg/ 删" "grep -q '^inpack_order True' <<< \"$out\""
 ck "⑭ 进度行写进出包进度文件：分步「直连库·基础管线」、末行 4/4" "grep -q '^inpack_prog True' <<< \"$out\""
 ck "⑭ 出包内编路数按段 7 控制器同一规则：1 ≤ 路数 ≤ 核数" "grep -q '^inpack_lanes True' <<< \"$out\""
+ck "⑭ 种子对按片元源码成组：X1 → X2 → Y1、1 路片元库只编 2 次（严格按名次要 3 次）" "grep -q '^inpack_group True' <<< \"$out\""
 cat > "$T/probe.m" <<'M'
 // 查归档：库按 D 路字节 newLibraryWithData 载入（设备读法），描述同 build_pipeline_pair（只给两个函数描述）
 #import <Metal/Metal.h>
