@@ -582,10 +582,12 @@ class RootsTest(unittest.TestCase):
         for tag in ('v2', 'v3'):
             self.store.begin('原创', tag).commit()
         real, free = roots.remove_owned, []
-        def probe(p):
+        script = ('from pack.orch.roots import Roots; import sys; r=Roots(sys.argv[1],shared=False); '
+                  'exec("try:\\n with r.locked(\'原创\',timeout=.2): pass\\nexcept TimeoutError:\\n sys.exit(7)")')
+        def probe(p):   # 文件锁按进程算：另起进程拿锁才看得出锁放没放（同 test_kernel_lock_excludes_another_process）
             if Path(p).parent.name == roots.TRASH:
-                other = roots.Roots(self.store.path, shared=False)
-                with other.locked('原创', timeout=.2):
+                r = subprocess.run([sys.executable, '-X', 'utf8', '-c', script, str(self.store.path)], cwd=roots.REPO, capture_output=True)
+                if r.returncode == 0:
                     free.append(Path(p).name)
             return real(p)
         err = io.StringIO()
