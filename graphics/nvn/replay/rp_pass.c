@@ -557,8 +557,8 @@ static int g_fl_park = -1, g_fl_area = -1;
 void rp_pass_flags_refresh(void) {
     g_fl_park = nvn_plat_flag("nvk_clear_park", 1) != 0;
     g_fl_area = nvn_plat_flag("nvk_pass_area", 1) != 0;
-    g_plan_full = nvn_plat_flag("nvk_pass_plan_full", 0) != 0;
-    g_fl_misc = nvn_plat_flag("nvk_misc_fast", 0) != 0;
+    g_plan_full = nvn_plat_flag("nvk_pass_plan_full", 1) != 0;
+    g_fl_misc = nvn_plat_flag("nvk_misc_fast", 1) != 0;
     if (g_fl_misc) {
         g_fl_diag_load = nvn_plat_flag("nvk_diag_load_dontcare", 0) != 0;
         g_fl_diag_store = nvn_plat_flag("nvk_diag_store_dontcare", 0) != 0;

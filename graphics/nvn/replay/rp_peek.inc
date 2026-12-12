@@ -24,7 +24,7 @@ enum { PK_KICK_MAX = 64, PK_SCAN_MAX = 200000, PK_QUEUED_MAX = 512, PK_DEPTH = 6
 #define PK_BUDGET_SUB_NS 1500000ull
 static int g_pk_on = -1;
 static int pk_on(void) {
-    if (g_pk_on < 0) g_pk_on = rp_fu_enabled() && nvn_vk_pipe_demand_kick_urgent && rp_shader_peek && rp_exec_cursor && nvn_plat_flag("nvk_fu_peek", 0) != 0;
+    if (g_pk_on < 0) g_pk_on = rp_fu_enabled() && nvn_vk_pipe_demand_kick_urgent && rp_shader_peek && rp_exec_cursor && nvn_plat_flag("nvk_fu_peek", 1) != 0;
     return g_pk_on;
 }
 static struct pk_walk {
