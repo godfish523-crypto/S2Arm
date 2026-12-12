@@ -887,7 +887,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
             if (Publish == "ios") { Metal.RefDir = Metal.FinalDir(Path.GetFullPath(IosOut)); LibPack.OnPacked = Metal.Packed; }
             var err = LibPack.Publish(MAC.All, IOS?.All, NoMac, Publish, IosOut, Chain, w, sourcesDone, GuestIn);
             if (Metal.RefDir != null) Say($"library refs: {Metal.RefsWritten} store entries now point at the published library");
-            Say($"library store hits: {Metal.HitsLib} lib at original key, {Metal.HitsRef} via ref/ key, {Metal.HitsOldRef} old-format ref at original key");
+            Say($"library store hits (iOS): {Metal.HitsLib} lib at original key, {Metal.HitsRef} via ref/ key, {Metal.HitsOldRef} old-format ref at original key");
             foreach (var l in w.ToString().Split('\n').Where(l => l.Length > 0)) Say(l);
             if (err != null) { Say(err); return 1; }
         }
@@ -1656,12 +1656,13 @@ static partial class Metal
     static Dictionary<string, byte[]> GetLib(string key)
     {
         var e = Store.Get(key);
-        if (e != null) { if (e.ContainsKey("lib")) Interlocked.Increment(ref HitsLib); else Interlocked.Increment(ref HitsOldRef); return e; }
+        var ios = key.StartsWith("mtl/ios/", StringComparison.Ordinal);   // 只数 iOS 库：引用只给 iOS 库用（Packed），Mac 库照旧存库字节
+        if (e != null) { if (ios) { if (e.ContainsKey("lib")) Interlocked.Increment(ref HitsLib); else Interlocked.Increment(ref HitsOldRef); } return e; }
         e = Store.Get(RefKey(key));
-        if (e != null) Interlocked.Increment(ref HitsRef);
+        if (e != null && ios) Interlocked.Increment(ref HitsRef);
         return e;
     }
-    /// <summary>取库命中：原键上的库字节 / ref/ 键上的引用 / 原键上的旧格式引用（修复前写的，旧版读到会 KeyNotFound）</summary>
+    /// <summary>iOS 库取库命中：原键上的库字节 / ref/ 键上的引用 / 原键上的旧格式引用（修复前写的，旧版读到会 KeyNotFound）</summary>
     internal static int HitsLib, HitsRef, HitsOldRef;
     internal static bool LibExists(string key) => Store.Exists(key) || Store.Exists(RefKey(key));
     static byte[] LibOf(Dictionary<string, byte[]> e)
