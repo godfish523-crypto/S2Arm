@@ -5,7 +5,7 @@
 //   2) C1 slab 会话预热与首 1 MiB 逐页预触（rp_draw_prewarm_c1）：
 //      - 开档预建 1 块并对首 1 MiB 全部 256 页写 0 预触（哨兵 0xA5 全清零）、二次调用幂等、首笔 C1 绘制 0 次新建；
 //      - 关档（nvk_bind_dq_headroom=0 或 nvk_stg_pretouch=0）跳过预热、首次绘制照常懒建；
-//      - 预热 OOM 返回 0 且不锁死 g_c1_slab_failed，恢复后绘制照常落进 C1 slab；
+//      - 预热 OOM 返回 0 且不占零表名额，恢复后绘制照常落进 C1 slab；
 //   3) nvk_hitch_log=1 帧边界同步取走 RP_FR_UBF_STEAL_N/B 并通过弱钩子 nvn_gpu_hitch_dq_take 输出「长帧绑定DQ：」伴随行，
 //      正常帧 format=0 清零不滞留，长帧 format=1 格式化并打印；nvk_hitch_log=0 时零投影、零调用。
 #define main replay_fixture_main
@@ -308,7 +308,7 @@ static void test_c1_prewarm_and_touch(void) {
     CHECK(rp_draw_prewarm_c1() == 0);
     CHECK(rp_draw_test_c1_prewarmed() == 0);
 
-    // 4) 预热期 OOM：返回 0 且绝不锁死 g_c1_slab_failed，恢复后首笔 C1 绘制照常建 slab 成功
+    // 4) 预热期 OOM：返回 0 且不占零表名额，恢复后首笔 C1 绘制照常建 slab 成功
     g_headroom_flag = 1;
     g_pretouch_flag = 1;
     pass_fresh();

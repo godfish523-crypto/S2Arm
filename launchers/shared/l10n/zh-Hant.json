@@ -4146,6 +4146,7 @@
   "{0} · {1}（任务 {2}）": "{0} · {1}（任務 {2}）",
   "{0}（任务 {1}）": "{0}（任務 {1}）",
   "spaceOverride 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。": "spaceOverride 僅支援 Mac 打包（build）與打 iPhone 包（ipa）任務的布林值。",
+  "withoutShaders 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。": "withoutShaders 僅支援 Mac 打包（build）與打 iPhone 包（ipa）任務的布林值。",
   "followUp 仅支持打 iPhone 包（ipa）任务的布尔值。": "followUp 僅支援打 iPhone 包（ipa）任務的布林值。",
   "无效的任务标识。": "無效的任務標識。",
   "请选择完整的 S2Arm 源码目录，缺少：{0}": "請選擇完整的 S2Arm 原始碼目錄，缺少：{0}",

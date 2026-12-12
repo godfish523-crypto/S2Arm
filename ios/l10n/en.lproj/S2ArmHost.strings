@@ -48,6 +48,8 @@
 "cheats.unnamed" = "Untitled";
 "cheats.mac.settings" = "Game Settings";
 "cheats.mac.empty" = "No cheats for this game";
+"mouse.capture.hint.title" = "Mouse captured";
+"mouse.capture.hint.body" = "Moving the mouse turns the camera; press Esc to release it. To stop capturing: Controller settings → Mouse → Moving the mouse, choose “Does nothing” (this game only).";
 "cheats.mac.readError" = "Couldn’t read cheats";
 "common.cancel" = "Cancel";
 "common.delete" = "Delete";

@@ -919,9 +919,7 @@ static void vk_dq_init(VkDevice dev) {
     (void)dq_take_failure();
 #define DQ_GET(f) r_##f = (PFN_##f)vkGetDeviceProcAddr(dev, #f);
     DQ_CMDS(DQ_GET)
-    // The instance requests Vulkan 1.1: use the explicitly enabled KHR aliases.
-    r_vkCmdDrawIndirectCount = (PFN_vkCmdDrawIndirectCount)vkGetDeviceProcAddr(dev, "vkCmdDrawIndirectCountKHR");
-    r_vkCmdDrawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)vkGetDeviceProcAddr(dev, "vkCmdDrawIndexedIndirectCountKHR");
+    // IndirectCount 的真入口由后端在 vk_dq_init 之后按设备层选好的覆盖（backend_vulkan.c；s2a_vk_pick_entry：申请 1.1 → 已启用的 KHR 名）
     dq_tune();   // 每次开会话都读
     atomic_store_explicit(&g_dq_stat, diag_on(NVN_DIAG_GPUTIME), memory_order_relaxed);
     if (g_dq_ring) vk_dq_drain();   // 会话重开前清空队列，确保改 g_fill_mask / g_dq_hitch_log 时无在途记录

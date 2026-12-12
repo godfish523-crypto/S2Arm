@@ -20,6 +20,8 @@
 #   ⑫ 顶点库按最近使用淘汰（LRU，上限按源码字节 S2A_BG_VS_CACHE_BYTES）：1 路、上限放得下 2 份，A B A C A → 编 3 次、D E D F E → 4 次（FIFO / 满了清空 / 不淘汰都对不上）
 #   ⑪ bg_stats 的 step 分步计时：⑩ 那 8 对——建管线、归档各计 8 次，顶点 / 片元源码各一份、库各编 1–3 次（按路），四项微秒 > 0
 #   ⑬ 编译约定：出包编库与后台编基础管线的库都按 Mac 出包 iOS 链的约定编（Metal 3.2、relaxed 数学）：源码里 #if 守卫，版本或数学模式不对就编不过
+#   ⑭ 出包内编（s2a_onphone_pipelines_inpack）：种子按首遇先后（F 行帧号、再 R 行先后）、让路留 .bg/ 再调续编、进度写 S2A_PROGRESS、路数 1–核数
+#   ⑮ 片元库各路共用缓存：A B A 只编 2 次
 #   ⑩ 同一片元的长清单（单阶段程序的款，每个顶点配同一个覆盖片元）：8 对共用一段片元源码、S2A_BG_LANES=3 → bg_stats lanes 3、编成 8（原先按片元切只 1 个单元、只开 1 路）
 # 期望手写（不取自被测实现的输出）：文件名按设备同一公式另算；压缩件解压后前 4 字节应是归档魔数。
 set -u
@@ -246,6 +248,62 @@ def lru_run(tag, seq):
 l1, l2 = lru_run('a', 'ABACA'), lru_run('b', 'DEDFE')
 print('vs_lru', l1 == (0, 5, 3) and l2 == (0, 5, 4), l1, l2)
 del os.environ['S2A_BG_LANES'], os.environ['S2A_BG_VS_CACHE_BYTES']
+# ⑭ 出包内编（12-11）：s2a_onphone_pipelines_inpack——同一编法，种子按首遇先后排；让路停下留 .bg/、再调接着编；进度行同时写出包进度文件（S2A_PROGRESS）
+#   清单原序 P0 P1 P2 P3（同一片元 F2）；随包 pso_manifest.tsv：R(P2)、F(P3) 帧 7、R(P1)、F(P2) 帧 40、F(P0) 没帧号（不算）
+#   期望（按规则手写）：P3（F 7）→ P2（F 40，比它的 R 名次前）→ P1（R）→ P0（不在种子）
+os.environ['S2A_BG_LANES'] = '1'
+od = os.path.join(T, 'inp', 'direct', 'pipelines.ios26'); os.makedirs(os.path.join(od, '.bg', 'src'))
+for b in (VF, F2): open(os.path.join(od, '.bg', 'src', sh(b) + '.metal'), 'wb').write(b)
+PK = ['%016X' % (0xE0 + i) for i in range(4)]
+open(os.path.join(od, '.bg', 'plan.tsv'), 'w').write('# 表头\n' + ''.join('\t'.join((k, K2A, 'main0_d', 'sAA_main0', sh(VF), sh(F2))) + '\n' for k in PK))
+skey = lambda k: (pad(k) + pad(K2A) + b'\1' * 40).hex()
+open(os.path.join(T, 'inp', 'direct', 'pso_manifest.tsv'), 'w').write(f'# m\nR\t{skey(PK[2])}\nF\t{skey(PK[3])}\t7\nR\t{skey(PK[1])}\nF\t{skey(PK[2])}\t40\nF\t{skey(PK[0])}\n')
+outp = lambda k: os.path.join(od, 'p' + hashlib.sha256(f'{k}_b\t{K2A}_b\tmain0_d'.encode()).hexdigest()[:40] + '.mtl4archive.lzfse')
+prog_f = os.path.join(T, 'inp', 'progress.tsv'); os.environ['S2A_PROGRESS'] = prog_f
+L.s2a_onphone_pipelines_inpack.argtypes = [c, YF, c, n]
+asked = [0]
+def two():
+    asked[0] += 1
+    return 1 if asked[0] > 2 else 0
+i1 = L.s2a_onphone_pipelines_inpack(od.encode(), YF(two), sm, ctypes.c_size_t(len(sm)))
+have1 = [os.path.isfile(outp(k)) for k in PK]
+print('inpack_yield', i1 == 4 and have1 == [False, False, True, True] and os.path.isfile(os.path.join(od, '.bg', 'plan.tsv')) and not os.path.exists(os.path.join(od, 'bg_stats.json')),
+      i1, have1, sm.value.decode(errors='replace')[:200])
+i2 = L.s2a_onphone_pipelines_inpack(od.encode(), YF(), sm, ctypes.c_size_t(len(sm)))
+mt = [os.stat(outp(k)).st_mtime_ns if os.path.isfile(outp(k)) else 0 for k in PK]
+st14 = json.load(open(os.path.join(od, 'bg_stats.json'))) if os.path.isfile(os.path.join(od, 'bg_stats.json')) else {}
+print('inpack_order', i2 == 0 and all(mt) and mt[3] < mt[2] < mt[1] < mt[0] and st14.get('seed_first') == 3 and st14.get('built') == 2 and st14.get('had') == 2
+      and not os.path.exists(os.path.join(od, '.bg')), i2, mt, {k: st14.get(k) for k in ('seed_first', 'built', 'had', 'n')})
+pp = [l.split('\t') for l in open(prog_f, encoding='utf-8').read().splitlines()] if os.path.isfile(prog_f) else []
+print('inpack_prog', len(pp) >= 2 and all(len(r) == 4 and r[1] == '直连库·基础管线' and r[3] == '4' for r in pp) and pp[-1][2] == '4', pp[-3:])
+why = ctypes.create_string_buffer(400); L.s2a_onphone_inpack_lanes.restype = ctypes.c_long; L.s2a_onphone_inpack_lanes.argtypes = [c, n]
+ln = L.s2a_onphone_inpack_lanes(why, ctypes.c_size_t(len(why)))
+print('inpack_lanes', 1 <= ln <= os.cpu_count(), ln, why.value.decode(errors='replace')[:200])
+# ⑭ 分组：种子对按片元源码成组、组按组内最小名次、组内按名次（片元单槽缓存，相邻换片元就重编一次）。
+#   片元 A = FF（main0）、B = F2（sAA_main0）；种子 F 行：X1（A）帧 1、Y1（B）帧 2、X2（A）帧 3 → 期望 X1 → X2 → Y1，1 路片元库编 2 次（严格按名次 X1 Y1 X2 要 3 次）
+gd = os.path.join(T, 'grp', 'direct', 'pipelines.ios26'); os.makedirs(os.path.join(gd, '.bg', 'src'))
+for b in (VF, FF, F2): open(os.path.join(gd, '.bg', 'src', sh(b) + '.metal'), 'wb').write(b)
+X1, Y1, X2 = '%016X' % 0xF1, '%016X' % 0xF2, '%016X' % 0xF3
+grows = [(X1, FK, 'main0_d', 'main0', sh(VF), sh(FF)), (Y1, K2A, 'main0_d', 'sAA_main0', sh(VF), sh(F2)), (X2, FK, 'main0_d', 'main0', sh(VF), sh(FF))]
+open(os.path.join(gd, '.bg', 'plan.tsv'), 'w').write('# 表头\n' + ''.join('\t'.join(r) + '\n' for r in grows))
+gk = lambda v, f: (pad(v) + pad(f) + b'\1' * 40).hex()
+open(os.path.join(T, 'grp', 'direct', 'pso_manifest.tsv'), 'w').write(f'F\t{gk(X1, FK)}\t1\nF\t{gk(Y1, K2A)}\t2\nF\t{gk(X2, FK)}\t3\n')
+gout = lambda v, f: os.path.join(gd, 'p' + hashlib.sha256(f'{v}_b\t{f}_b\tmain0_d'.encode()).hexdigest()[:40] + '.mtl4archive.lzfse')
+os.environ['S2A_PROGRESS'] = os.path.join(T, 'grp', 'progress.tsv')
+g1 = L.s2a_onphone_pipelines_inpack(gd.encode(), YF(), sm, ctypes.c_size_t(len(sm)))
+gm = [os.stat(gout(v, f)).st_mtime_ns if os.path.isfile(gout(v, f)) else 0 for v, f in ((X1, FK), (X2, FK), (Y1, K2A))]
+gst = json.load(open(os.path.join(gd, 'bg_stats.json'))) if os.path.isfile(os.path.join(gd, 'bg_stats.json')) else {}
+print('inpack_group', g1 == 0 and all(gm) and gm[0] < gm[1] < gm[2] and (gst.get('step') or {}).get('fs_lib_n') == 2, g1, gm, (gst.get('step') or {}).get('fs_lib_n'))
+# ⑮ 片元库各路共用缓存（12-11）：1 路、清单片元 A B A（无种子、保清单原序）→ 单槽时第二个 A 要重编（3 次），共用缓存兜住只编 2 次
+cd_ = os.path.join(T, 'fsc', 'direct', 'pipelines.ios26'); os.makedirs(os.path.join(cd_, '.bg', 'src'))
+for b in (VF, FF, F2): open(os.path.join(cd_, '.bg', 'src', sh(b) + '.metal'), 'wb').write(b)
+crows = [('%016X' % 0xD1, FK, 'main0_d', 'main0', sh(VF), sh(FF)), ('%016X' % 0xD2, K2A, 'main0_d', 'sAA_main0', sh(VF), sh(F2)),
+         ('%016X' % 0xD3, FK, 'main0_d', 'main0', sh(VF), sh(FF))]
+open(os.path.join(cd_, '.bg', 'plan.tsv'), 'w').write('# 表头\n' + ''.join('\t'.join(r) + '\n' for r in crows))
+c1 = L.s2a_onphone_pipelines_inpack(cd_.encode(), YF(), sm, ctypes.c_size_t(len(sm)))
+cst = json.load(open(os.path.join(cd_, 'bg_stats.json'))) if os.path.isfile(os.path.join(cd_, 'bg_stats.json')) else {}
+print('fs_shared', c1 == 0 and cst.get('built') == 3 and (cst.get('step') or {}).get('fs_lib_n') == 2, c1, cst.get('built'), (cst.get('step') or {}).get('fs_lib_n'))
+del os.environ['S2A_BG_LANES'], os.environ['S2A_PROGRESS']
 
 # 压缩件解压后应是归档（前 4 字节不是 lzfse 流的块头，而是解开的归档）
 lc = ctypes.CDLL('/usr/lib/libcompression.dylib')
@@ -288,6 +346,12 @@ ck "⑨ 编完 1 对后换包：退 5、那对落在旧的那份、新包原样"
 ck "⑩ 同一片元的 8 对清单指定 3 路：开 3 路、8 对全编成" "grep -q '^one_frag_lanes True' <<< \"$out\""
 ck "⑪ bg_stats 分步计时：建管线 / 归档各 8 次、顶点 / 片元库各 1–3 次、四项微秒 > 0" "grep -q '^step_time True' <<< \"$out\""
 ck "⑫ 顶点库按最近使用淘汰：A B A C A 编 3 次、D E D F E 编 4 次（上限放得下 2 份）" "grep -q '^vs_lru True' <<< \"$out\""
+ck "⑭ 出包内编让路：问到第 3 对就让 → 退 4、只出首遇在前的 P3 P2、.bg/ 留着" "grep -q '^inpack_yield True' <<< \"$out\""
+ck "⑭ 再调接着编完：P3 → P2 → P1 → P0（F 行按帧号、再 R 行先后、再其余），种子在前 3、新编 2、已有 2、.bg/ 删" "grep -q '^inpack_order True' <<< \"$out\""
+ck "⑭ 进度行写进出包进度文件：分步「直连库·基础管线」、末行 4/4" "grep -q '^inpack_prog True' <<< \"$out\""
+ck "⑭ 出包内编路数按段 7 控制器同一规则：1 ≤ 路数 ≤ 核数" "grep -q '^inpack_lanes True' <<< \"$out\""
+ck "⑭ 种子对按片元源码成组：X1 → X2 → Y1、1 路片元库只编 2 次（严格按名次要 3 次）" "grep -q '^inpack_group True' <<< \"$out\""
+ck "⑮ 片元库各路共用缓存：清单片元 A B A、1 路只编 2 次（单槽要 3 次）" "grep -q '^fs_shared True' <<< \"$out\""
 cat > "$T/probe.m" <<'M'
 // 查归档：库按 D 路字节 newLibraryWithData 载入（设备读法），描述同 build_pipeline_pair（只给两个函数描述）
 #import <Metal/Metal.h>

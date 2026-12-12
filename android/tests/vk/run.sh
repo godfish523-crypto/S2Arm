@@ -434,7 +434,7 @@ case "$mode" in
     --asan) cflags+=(-fsanitize=address,undefined -fno-omit-frame-pointer) ;;
     --shown-only) cflags+=(-DS2A_C883_TEST=1) ;;
     --pipe-call-lifetime) cflags+=(-DS2A_BACKEND_PIPE_CALL_TEST=1) ;;
-    ""|--rp-dep-mode|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--clear-att-only|--fb-pool-only) ;;
+    ""|--rp-dep-mode|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-occ|--gs-occ-neg|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--clear-att-only|--fb-pool-only) ;;
     *) echo "未知参数：${mode}（可用 --tsan / --asan）" >&2; exit 64 ;;
 esac
 # 撤改只写入临时源码副本；逐项必须红在指定行为断言。
@@ -1079,7 +1079,7 @@ if [ "$mode" = "--gs-core" ]; then
 fi
 if [ "$mode" = "--gs-no-cap" ] || [ "$mode" = "--gs-neg-cap" ]; then
     set +e
-    env -u S2A_CAPPROBE_RESULT timeout 60 "$out/t_backend_vk" "$out/shaders" --gs-no-cap 2>&1 | tee "$out/gs-log"
+    env -u S2A_CAPPROBE_RESULT S2A_VK_TEST_HIDE_GS=1 timeout 60 "$out/t_backend_vk" "$out/shaders" --gs-no-cap 2>&1 | tee "$out/gs-log"
     rc=${PIPESTATUS[0]}
     set -e
     if [ "$mode" = "--gs-neg-cap" ]; then
@@ -1087,7 +1087,25 @@ if [ "$mode" = "--gs-no-cap" ] || [ "$mode" = "--gs-neg-cap" ]; then
         echo 'PASS: 忽略无能力时目标断言红'; exit 0
     fi
     if [ "$rc" -ne 0 ] || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/gs-log"; then echo '【红】无探测拒绝失败' >&2; exit 1; fi
-    echo 'PASS: 无探测时 GS 未启用且 shader 拒绝'; exit 0
+    echo 'PASS: 设备没有 geometryShader 时 GS 未启用且 shader 拒绝'; exit 0
+fi
+# #3033：几何 + 遮挡查询组合不安全（不给探针结果）→ 几何着色器照开、几何阶段绘制的查询读回按可见；组合安全（探针 supported）→ 照常计数。
+#   --gs-occ-neg：测试钩子关掉读回的「强制可见至少 1」，不安全臂必须红在「GS+occ 读回」
+if [ "$mode" = "--gs-occ" ] || [ "$mode" = "--gs-occ-neg" ]; then
+    set +e
+    if [ "$mode" = "--gs-occ-neg" ]; then
+        env -u S2A_CAPPROBE_RESULT timeout 60 "$out/t_backend_vk" "$out/shaders" --gs-occ-neg > "$out/gs-occ-neg.log" 2>&1; rc=$?
+        set -e
+        if [ "$rc" -eq 0 ] || ! grep -q 'GS+occ 读回' "$out/gs-occ-neg.log"; then cat "$out/gs-occ-neg.log"; echo '【红】gs-occ 负对照没红在读回' >&2; exit 1; fi
+        echo 'PASS: 去掉强制可见时不安全臂红在「GS+occ 读回」'; exit 0
+    fi
+    env -u S2A_CAPPROBE_RESULT timeout 60 "$out/t_backend_vk" "$out/shaders" --gs-occ-unsafe > "$out/gs-occ-unsafe.log" 2>&1; r1=$?
+    timeout 60 "$out/t_backend_vk" "$out/shaders" --gs-occ-safe > "$out/gs-occ-safe.log" 2>&1; r2=$?
+    set -e
+    grep -h 'GS+occ（' "$out/gs-occ-unsafe.log" "$out/gs-occ-safe.log"
+    if [ "$r1" -ne 0 ] || [ "$r2" -ne 0 ] || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/gs-occ-unsafe.log" "$out/gs-occ-safe.log"; then
+        cat "$out/gs-occ-unsafe.log" "$out/gs-occ-safe.log"; echo "【红】GS+occ rc=$r1/$r2" >&2; exit 1; fi
+    echo 'PASS: 组合不安全时几何着色器照开、查询读回按可见；组合安全时照常计数；validation 0 条'; exit 0
 fi
 if [ "$mode" = "--gs-neg-stage" ] || [ "$mode" = "--gs-neg-flags" ]; then
     set +e

@@ -142,7 +142,9 @@ int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why
 // 会话保留到进程退出时，在 Stop 的剩余时限内等驱动缓存最终代际。
 void nvk_session_flush_pipe_cache(void) {
     extern void nvn_gpu_vk_pipe_cache_flush(uint64_t deadline);
+    extern void nvn_gpu_vk_texsub_report_retained(void);
     if (!nvk_session_ready()) return;
+    nvn_gpu_vk_texsub_report_retained();
     nvn_gpu_vk_pipe_cache_flush(nvk_session_stop_deadline());
 }
 

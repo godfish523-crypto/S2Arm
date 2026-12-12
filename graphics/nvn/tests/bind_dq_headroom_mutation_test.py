@@ -59,8 +59,8 @@ MUTATIONS = [
     (
         "M3-c1-prewarm-oom-poisons-flag",
         "graphics/nvn/replay/rp_draw.c",
-        "return 0;   // 预热期 OOM 绝不置 g_c1_slab_failed，绘制期恢复后照常懒建",
-        "{ g_c1_slab_failed = 1; return 0; }",
+        "return 0;   // 预热期 OOM 不占零表名额，绘制期恢复后照常懒建",
+        "{ g_c1_nslab = c1_slab_cap(); for (int i = 0; i < g_c1_nslab; i++) g_c1_slabs[i].used = C1_SLAB_BYTES; return 0; }",   # 预热 OOM 把零表名额占满：绘制期不再建块
         "g_buf_creates == creates_oom + 1",
     ),
     (

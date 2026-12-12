@@ -189,6 +189,36 @@ class Shader:
         """放掉片元库缓存（s2a_onphone_build_base_pipeline 按片元源码单槽缓存）"""
         self.lib.s2a_onphone_build_base_pipeline_end()
 
+    def inpack(self, pdir, budget_s):
+        """出包内编随包基础管线（ios/onphone_pack_shader.m s2a_onphone_pipelines_inpack）：按清单首遇先后编，每对之前问一次让不让——
+        编满 budget_s 秒、或宿主说取消就让（暂停时宿主检查点在这里阻塞，回前台 / 继续后接着编）。→ (退出码, 一行结论, 是否因取消而停)
+        退出码 0 走完（.bg/ 删了）、4 让了（.bg/ 留着，装完后台编接着编）、1 没有清单、3 已有一份在跑；宿主没有这个入口 → (-1, 原因, False)"""
+        try:
+            fn = self.lib.s2a_onphone_pipelines_inpack
+        except AttributeError:
+            return -1, "这份 Metal 侧实现没有出包内编入口", False
+        YF = ctypes.CFUNCTYPE(ctypes.c_int)
+        fn.argtypes = [ctypes.c_char_p, YF, ctypes.c_char_p, ctypes.c_size_t]
+        fn.restype = ctypes.c_int
+        try:
+            chk = ctypes.CDLL(None).s2a_onphone_pack_py_check   # 暂停时阻塞、取消返回 1（Mac 判官没有：只看时间预算）
+            chk.restype = ctypes.c_int
+        except AttributeError:
+            chk = None
+        t0, cancelled = time.monotonic(), [False]
+
+        def y():   # 编法的各路线程并发调（ctypes 回调自带 GIL）
+            if time.monotonic() - t0 >= budget_s:
+                return 1
+            if chk is not None and chk():
+                cancelled[0] = True
+                return 1
+            return 0
+        cb = YF(y)   # 回调对象活到调用结束
+        sm = ctypes.create_string_buffer(2048)
+        rc = fn(str(pdir).encode(), cb, sm, len(sm))
+        return rc, sm.value.decode(errors="replace"), cancelled[0]
+
     def warm(self, out_dir):
         e = ctypes.create_string_buffer(1024)
         rc = self.lib.s2a_onphone_build_warm_pair(str(out_dir).encode(), e, len(e))
@@ -347,6 +377,9 @@ def build_lib(root, out, runner, log_path):
     return direct_lib.main([str(root), str(out)])
 
 
+INPACK_BASE_S = float(os.environ.get("S2A_INPACK_BASE_S", "300"))   # 出包内编基础管线至多几秒（ios/onphone_verdict.m S7_BASE_BUDGET_S 同值；0 = 不在出包内编）
+
+
 def need_gpu(on):
     """声明接下来这一步要不要 GPU（宿主 ios/onphone_pack.m s2a_onphone_pack_py_gpu）；要时随即过一次检查点（inproc.CHECK：在后台就停着等回前台，取消抛异常）。
     Mac / 旧宿主没有这个入口：空操作"""
@@ -418,7 +451,20 @@ def build_pipelines(out, osv, shader, log_path, capture_dir):
         need_gpu(False)
     if wrc != 0:
         say(f"🟡 首查预热对没出成：{werr[:200]}")
-    say(f"基础管线装完后台编：清单 {len(plan)}/{len(jobs)} 对（缺源码 {lack_n}），源码 {src_mb:.1f} MB → {pdir.name}/.bg；首查预热对 {'1 份' if wrc == 0 else '没出'}")
+    say(f"基础管线清单 {len(plan)}/{len(jobs)} 对（缺源码 {lack_n}），源码 {src_mb:.1f} MB → {pdir.name}/.bg；首查预热对 {'1 份' if wrc == 0 else '没出'}")
+    # 出包内编（12-11 定）：「出好了」之前按首遇先后把基础管线编进包里，玩家出完马上玩就查得中；至多 INPACK_BASE_S 秒（余下装完由 App 后台接着编）。
+    #   进度按分步「直连库·基础管线」写进出包进度文件（宿主折段内 88%–100%，ios/onphone_verdict.m S7）；建管线要 GPU，同首查预热对
+    if plan and INPACK_BASE_S > 0:
+        need_gpu(True)
+        try:
+            rc, sm, cancelled = shader.inpack(pdir, INPACK_BASE_S)
+        finally:
+            need_gpu(False)
+        say(f"出包内编基础管线：退出 {rc}；{sm}")
+        if cancelled:
+            chk = getattr(sys.modules.get("inproc"), "CHECK", None)
+            if chk:
+                chk()   # 宿主说取消：经检查点抛出（同其余各步）
     return len(plan), len(jobs), src
 
 
@@ -568,7 +614,7 @@ def main(argv):
         return rc
     base_ok, base_n, why0, src = 0, 0, "", {}
     if shader is not None and not a.no_pipelines:
-        sub("基础管线归档", 0.99, 1.0)   # 段内最后 1%：出库那 99% 由宿主按各计数器的时间占比折（ios/onphone_verdict.m s2a_opp_s7_frac）
+        say("基础管线：清单 + 首查预热对 + 出包内编")   # 段内比例由宿主按进度文件各分步折（出包内编写「直连库·基础管线」，ios/onphone_verdict.m s2a_opp_s7_frac），这里不另设子步
         osv = a.osv if a.osv else _osv()
         base_ok, base_n, src = build_pipelines(a.out, osv, shader, log_path, cap)   # base_ok = 进装完后台编清单的对数；src：对的来源计数（含跳过的覆盖对）
         if not base_n:

@@ -3757,6 +3757,7 @@
   "{0} · {1}（任务 {2}）": "{0} · {1}（タスク {2}）",
   "{0}（任务 {1}）": "{0}（タスク {1}）",
   "spaceOverride 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。": "spaceOverride は Mac ビルド（build）と iPhone パッケージ（ipa）タスクのブール値のみ受け付けます。",
+  "withoutShaders 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。": "withoutShaders は Mac ビルド（build）と iPhone パッケージ（ipa）タスクのブール値のみ受け付けます。",
   "followUp 仅支持打 iPhone 包（ipa）任务的布尔值。": "followUp は iPhone パッケージ（ipa）タスクのブール値のみ受け付けます。",
   "无效的任务标识。": "無効なタスク ID です。",
   "请选择完整的 S2Arm 源码目录，缺少：{0}": "完全な S2Arm ソースフォルダを選択してください。不足：{0}",
