@@ -616,11 +616,15 @@ void s2a_ios_game_data_lost(const char *why) {
 // 初启失败页的原因句（12-02 起改走字符串表 initFail.*，六种界面语言；原先 C 层递中文原宏、只有中英两份）：按 C 层给的码 id 取句。
 //   码 id → 键的归类登记在 launchers/shared/experience.v1.json init_fail_page.codes，check_experience.py 核这里每个码 id 与键都在。
 //   地址空间不够那两类带两个数（have = 这次给了多少、need = 这款要多少，MB）：两个都有就用带数字的句子（「只有 X MB、这款要 Y MB」），否则用不带数字的
+// 弱链接[lab]：s2a_iml_third_party（ios/iml_text.m；输入工作台不编它，取不到按通用措辞）
+int s2a_iml_third_party(void) __attribute__((weak_import));   // ios/iml_text.m：第三方 / 通配描述文件重签（描述文件 App ID 与包名不符）→ .thirdParty 措辞（输入工作台工程没链它：照旧通用措辞）
 static NSString *init_fail_reason(NSString *cid, unsigned long long need_mb, unsigned long long have_mb) {
     NSString *have = [NSString stringWithFormat:@"%llu", have_mb], *need = [NSString stringWithFormat:@"%llu", need_mb];
     BOOL nums = need_mb && have_mb;
-    if ([cid isEqualToString:@"device_address_space_iml"])
-        return nums ? [NSString stringWithFormat:S2AL(@"initFail.reason.deviceIml.numbers"), have, need] : S2AL(@"initFail.reason.deviceIml");
+    if ([cid isEqualToString:@"device_address_space_iml"]) {
+        if (!s2a_iml_third_party || !s2a_iml_third_party()) return nums ? [NSString stringWithFormat:S2AL(@"initFail.reason.deviceIml.numbers"), have, need] : S2AL(@"initFail.reason.deviceIml");
+        return nums ? [NSString stringWithFormat:S2AL(@"initFail.reason.deviceIml.numbers.thirdParty"), have, need] : S2AL(@"initFail.reason.deviceIml.thirdParty");   // 第三方 / 通配描述文件重签：首句直接点名
+    }
     if ([cid isEqualToString:@"device_address_space"])
         return nums ? [NSString stringWithFormat:S2AL_TV(@"initFail.reason.device.numbers"), have, need] : S2AL_TV(@"initFail.reason.device");
     if ([cid isEqualToString:@"session_ctrl"]) return S2AL(@"initFail.reason.runtime");
@@ -1240,9 +1244,20 @@ int s2a_shell_game_sign_state(const char *gid) {
     g_sign_cache[@(gid)] = @[@(mt), @(g_cert_gen), @(rj != nil), @(st)];
     return st;
 }
+// 出包末尾预建开局管线（ios/onphone_pack.m stage_prebuild）把本进程绑定到那一款：图形层已按它建了设备、读了映射表、开了归档（一进程一款，
+//   同开局之后）。只在还没开过局、没绑过别款时绑上（回 0）；同一款再绑也回 0。出包线程调，主线程读：先写号再置标记
+static char g_bound_gid[17]; static _Atomic int g_bound;
+int s2a_app_bind_game(const char *gid) {
+    if (atomic_load(&g_game_picked)) return 1;
+    if (atomic_load(&g_bound)) return strcmp(g_bound_gid, gid) ? 1 : 0;
+    snprintf(g_bound_gid, sizeof g_bound_gid, "%s", gid); atomic_store(&g_bound, 1);
+    LOG("游戏库：本进程已为 %s 预建开局管线，同一进程只开这一款", gid);
+    return 0;
+}
 static void library_play_go(const char *gid, S2ASceneDelegate *sd) {
-    if (atomic_load(&g_game_picked)) {
-        LOG("游戏库：同一进程第二次 Play %s，拒绝（一进程一款）", gid);
+    if (atomic_load(&g_game_picked) || (atomic_load(&g_bound) && strcmp(g_bound_gid, gid))) {
+        if (atomic_load(&g_game_picked)) LOG("游戏库：同一进程第二次 Play %s，拒绝（一进程一款）", gid);
+        else LOG("游戏库：本进程已为 %s 预建开局管线，Play %s 拒绝（一进程一款）", g_bound_gid, gid);
         top_alert(sd.window, S2AL(@"app.library.reopen.title"), S2AL(@"app.library.reopen.message")); return;
     }
 #if !TARGET_OS_TV
