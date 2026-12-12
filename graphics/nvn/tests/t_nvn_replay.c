@@ -4449,6 +4449,7 @@ static void t_shadow_ic_lifetime(void) {
     CHECK(a && b);
     if (!a || !b) return;
     const unsigned slot = expected_shadow_slot(a);
+    g_flag_mirror2_max_mb = 0;   // 此夹具显式覆盖旧的交替双镜像（「第二份镜像失败沿用第一份」那段靠帧翻转换份；会话复位后第一次取镜像读它）
     nvn_be_shutdown_session();
     nvn_unimpl_reset();
     g_pg_tracked = 0;
@@ -4474,7 +4475,7 @@ static void t_shadow_ic_lifetime(void) {
     nvn_be_pool_del(a);
     const int dropped = !rp_test_shadow_ic_at(slot, a);
     CHECK(dropped);
-    if (!dropped) return;
+    if (!dropped) { g_flag_mirror2_max_mb = -1; return; }
     CHECK(rp_buf_mirrors() == 0);
 
     // 同一地址复用，旧影子释放后重新建，读到的是新池内容。
@@ -4500,14 +4501,14 @@ static void t_shadow_ic_lifetime(void) {
         if (expected_shadow_slot(pools[i]) != slot) { other = pools[i]; break; }
     }
     CHECK(other);
-    if (!other) return;
+    if (!other) { g_flag_mirror2_max_mb = -1; return; }
     nvn_be_pool_add(other, PG);
     CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)other, 16, NULL, NULL));
     CHECK(rp_test_shadow_ic_used() == 2);
     rp_buf_reset();
     const int reset = rp_test_shadow_ic_used() == 0;
     CHECK(reset);
-    if (!reset) return;
+    if (!reset) { g_flag_mirror2_max_mb = -1; return; }
     CHECK(rp_buf_mirrors() == 0);
     creates = g_buf_creates;
     CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)a, 16, NULL, NULL));
@@ -4516,6 +4517,7 @@ static void t_shadow_ic_lifetime(void) {
     nvn_be_pool_del(other);
     nvn_be_shutdown_session();
     g_buf_cpu_auto = 0;
+    g_flag_mirror2_max_mb = -1;
 }
 
 static void t_shadow_ic_failed(void) {
