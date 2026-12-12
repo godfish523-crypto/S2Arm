@@ -271,6 +271,42 @@ want_fp = hashlib.sha256(open(src, 'rb').read()).hexdigest()[:16]
 p_ = subprocess.run(CMD + ['--c1cb-fp'], capture_output=True, text=True); got_fp = p_.stdout.strip()
 check(p_.returncode == 0 and got_fp == want_fp, f'⑮ 两张表算法指纹 = C1Cb.cs 源码 sha256：期望 {want_fp} → 真结果 {got_fp or p_.stderr.strip()[:200]}')
 
+# ⑯ 缓存仓的库换成「指向产物」（12-11 Windows 出 iOS 包峰值 c；Build.cs Metal.Packed / ReadRef）：期望按设计手写——
+#   发布 iOS 后仓里 mtl 条目只剩 ref（不再有 lib 字节）；同链号再出按键全命中（iOS 编 0），产物分片逐字节同首出；
+#   上次产物分片截到 16 字节（打包写到一半失败）→ 引用对不上 sha256 / 越界 → 当没命中照常重编，产物照旧逐字节对；
+#   负对照：关掉 sha256 核对、把上次分片原地写坏 → 直接拿到坏字节（命中、编 0、产物与首出不同）
+import struct as _st, zlib as _zl
+def e_parts(path):
+    d = _zl.decompress(open(path, 'rb').read()[4:]); i = 8; out = {}
+    for _ in range(_st.unpack_from('<i', d, 4)[0]):
+        nl = _st.unpack_from('<i', d, i)[0]; i += 4; nm = d[i:i + nl].decode(); i += nl; bl = _st.unpack_from('<i', d, i)[0]; i += 4; out[nm] = d[i:i + bl]; i += bl
+    return out
+def mtl_kinds(cas):   # 只数 iOS 的库条目（条目键在 DSE1 串末尾、校验之前：mtl/ios/<摘要>）；Mac 库不换引用
+    ks = []
+    for p in glob.glob(os.path.join(t, cas, 'dshb', '*', '*.e')):
+        if b'mtl/ios/' in _zl.decompress(open(p, 'rb').read()[4:])[-32 - 80:-32]: ks.append(set(e_parts(p)))
+    return sum(1 for k in ks if 'ref' in k), sum(1 for k in ks if 'lib' in k)
+def paks(d): return {n: open(os.path.join(d, n), 'rb').read() for n in ls(d) if n.startswith('lib.') and n.endswith('.pak')}
+rc, o, _, r1, _, _ = build('r1', 'cas_r', '--publish', 'ios')
+nref, nlib = mtl_kinds('cas_r'); first = paks(r1)
+check(rc == 0 and nref > 0 and nlib == 0 and re.search(r'^library refs: [1-9]\d* store entries', o, re.M) and first,
+      f'⑯ 发布 iOS 后仓里 iOS 库条目全换成引用：ref {nref} 条、仍带 lib 字节 {nlib} 条（期望 0），分片 {sorted(first)}')
+rc, o, _, r2, _, _ = build('r2', 'cas_r', '--publish', 'ios')
+m2 = metal(o, 'ios')
+check(rc == 0 and m2 and m2[0] > 0 and m2[1] == 0 and paks(r2) == first, f'⑯ 同链号再出按键全命中上次产物：iOS (复用, 新编) = {m2}（期望新编 0），分片与首出逐字节相同 {paks(r2) == first}')
+half = {n: 16 for n in paks(r2)}   # 截到 16 字节：引用的那段（偏移 0、几 KB）一定只剩开头
+for n, z in half.items(): os.truncate(os.path.join(r2, n), z)   # 上次（r2）分片只写了开头：打包写到一半失败的样子
+check(half and all(os.path.getsize(os.path.join(r2, n)) == z for n, z in half.items()), f'⑯ 夹具：上次分片已截到 16 字节 {half}')
+rc, o, _, r3, _, _ = build('r3', 'cas_r', '--publish', 'ios')
+m3 = metal(o, 'ios')
+check(rc == 0 and m3 and m3[1] > 0 and paks(r3) == first, f'⑯ 上次分片半截：引用判不命中、照常重编 iOS (复用, 新编) = {m3}（期望新编 > 0），产物与首出逐字节相同 {paks(r3) == first}')
+print('【负对照开始】', flush=True)
+for n, b in paks(r3).items(): open(os.path.join(r3, n), 'wb').write(bytes(x ^ 0x5a for x in b))   # 上次（r3）分片原地写坏、长度不变
+rc, o, _, r4, _, _ = build('r4', 'cas_r', '--publish', 'ios', env_add={'S2A_LIBREF_NOCHECK': '1'})
+m4 = metal(o, 'ios')
+check(m4 and m4[1] == 0 and paks(r4) != first, f'⑯ 负对照（不核 sha256）：写坏的上次分片被当命中（新编 {m4 and m4[1]}），产物与首出不同 {paks(r4) != first}——核对确有必要')
+print('【负对照结束】', flush=True)
+
 shutil.rmtree(t, ignore_errors=True)
 print(f't_dmsh_reuse：{"全符" if not fails else f"{len(fails)} 例不符"}')
 sys.exit(1 if fails else 0)

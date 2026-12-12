@@ -25,6 +25,8 @@ interface ISharedBytes { string Ident(string name); void Release(string name); }
 
 static partial class LibPack
 {
+    /// <summary>发布打包（给了 consumed 的那条路）每写进分片一段就调：(名, 分片号, 偏移, 长度, sha256 十六进制)。出库进程设它把缓存仓的库换成引用（Build.cs Metal.Packed）</summary>
+    internal static Action<string, int, long, int, string> OnPacked;
     /// <summary>Python 那边 sys.exit(文本) 的情形（ps_inputs.write 报红）</summary>
     public sealed class Exit : Exception { public Exit(string m) : base(m) { } }
 
@@ -387,7 +389,7 @@ static partial class LibPack
                 if (sn != null) put[sn] = (sh, off, b.Length);
                 if (id != null) byId[id] = (sh, off, b.Length);
                 cur.Write(b);
-                if (consumed != null && (sn ?? n)[0] != '\0') consumed(sn ?? n);
+                if (consumed != null && (sn ?? n)[0] != '\0') { OnPacked?.Invoke(sn ?? n, sh, off, b.Length, h); consumed(sn ?? n); }
             }
             if (!ReferenceEquals(order, ents)) recs.Sort((a, b) => a.Key != b.Key ? a.Key.CompareTo(b.Key) : a.K.CompareTo(b.K));
             sizes.Add(cur.Position); cur.Dispose(); cur = null;
