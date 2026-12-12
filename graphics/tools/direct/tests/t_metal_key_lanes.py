@@ -8,7 +8,7 @@
 #   ① Windows 常数（峰值 128 / p90 96）、空闲 8 GB、16 核：L = 16、E = 5331 → 同时 1 支（修前 16 支 × 1.75 GB 远超 4 GB 预算）
 #   ② 同上、空闲 24000 MB：B = 12000 → 同时 2 支
 #   ③ 普通小支（0.1 MB，封顶以内）照旧开满 L 路：空闲 8 GB、4 核 → 同时 4 支（行为不变）
-#   每例另核「同时在编 × 估值 ≤ 预算，或只有 1 支」。负对照：WeightMb 去掉单键估算（一律按 p90）→ ① ② 同时在编到 L 路，必红
+#   每例另核「同时在编 × 估值 ≤ 预算，或只有 1 支」。反证（提交时手跑过，本脚本不内置）：WeightMb 去掉单键估算（一律按 p90）→ ① ② 同时在编到 L 路，判红
 import math, os, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '../../../../translator')); import dsh_batch
