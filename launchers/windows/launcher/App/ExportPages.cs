@@ -443,10 +443,13 @@ public sealed partial class EnvironmentWindow
 
     /// <summary>打开选中这款的出包页：正在出的 / 刚出完的就是这款 → 进度页；别的款在出时打开这款自己的出包页（点开始会排在后面），
     ///   不带到正在出的那款的进度页（玩家反馈：A 在出包时点 B 的出包，进的是 A 的页面）</summary>
-    private void OpenBuild()
+    private void OpenBuild() => OpenBuildPage(showLastResult: true);
+
+    // 右键明确要出包，刚出完也进配置页；上次结果仍可从「查看出包结果」打开。
+    private void OpenBuildPage(bool showLastResult)
     {
         locationsFor = null;   // 出包页每次打开都重读存放位置（剩余空间是当时的）
-        if (packGame?.Id == selectedGame && (packRunning || packState == "succeeded")) { Navigate("progress"); return; }
+        if (packGame?.Id == selectedGame && (packRunning || (showLastResult && packState == "succeeded"))) { Navigate("progress"); return; }
         Navigate("build");
     }
 
