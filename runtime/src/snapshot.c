@@ -523,6 +523,13 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
 
 // ---------- 存 ----------
 static FILE *open_in(const char *dir, const char *name, const char *mode) { char p[2048]; snprintf(p, sizeof p, "%s/%s", dir, name); return fopen(p, mode); }
+// 清单「完整」标记（12-11）：0.8.0 起快照贴图改 LZ4，0.7.x 只解得开 LZFSE，读新快照不崩但贴图缺块、读档后画面花 / 黑且不提示。
+//   新快照把完整标记写成新键 SNAP_DONE_KEY：0.7.x 只认旧键「完整」（判快照可用、恢复前核清单都看它），看不到新键 = 这款没有可用快照，不读、不花；
+//   本版读时新旧两键都认（旧版存的快照照常可用）。发版说明：0.8.0 起存的即时存档旧版本看不到，回到旧版本请用游戏内存档
+#define SNAP_DONE_KEY "完整2"
+static void man_done(FILE *f, int ok) { fprintf(f, SNAP_DONE_KEY "\t%d\n", ok); }   // 清单最后一行：写完才落盘
+static int man_get(const char *dir, const char *key, char *out, size_t n);
+static int snap_complete(const char *dir) { char v[16]; return (!man_get(dir, SNAP_DONE_KEY, v, sizeof v) && !strcmp(v, "1")) || (!man_get(dir, "完整", v, sizeof v) && !strcmp(v, "1")); }
 static int close_sync(FILE *f) { int e = fflush(f) || fsync(fileno(f)); return fclose(f) || e ? -1 : 0; }
 #include <fts.h>
 void s2a_snap_rmtree(const char *path);   // snapdel.c：删整棵目录（快照的临时 / 旧目录）；不存在不算错
@@ -755,7 +762,8 @@ static void snap_take_(const char *final_dir, int exit_after) {
     s2a_snap_progress("清单收尾");
     if (fman) {
         fprintf(fman, "内存段\t%d\n内存原始_MB\t%.1f\n内存压缩后_MB\t%.1f\n", nreg, raw / 1048576.0, comp / 1048576.0);
-        fprintf(fman, "耗时_哈希_s\t%.3f\n耗时_冻结_s\t%.3f\n耗时_内存账内核账_s\t%.3f\n耗时_内存_s\t%.3f\n完整\t%d\n", t1 - t0, t2 - t1, t3 - t2, t4 - t3, !e);
+        fprintf(fman, "耗时_哈希_s\t%.3f\n耗时_冻结_s\t%.3f\n耗时_内存账内核账_s\t%.3f\n耗时_内存_s\t%.3f\n", t1 - t0, t2 - t1, t3 - t2, t4 - t3);
+        man_done(fman, !e);
         e |= close_sync(fman); fman = NULL;
     }
     LOG("%s即时存档：写到 %s；冻结 %d us（线程 %d：入口 %d 出口 %d 等待 %d 睡眠 %d 已退出 %d 未启动 %d）；内存 %.0f MB → %.0f MB；哈希 %.2f s、冻结 %.2f s、账 %.2f s、内存 %.2f s；存档目录 %d 个文件 %.12s…",
@@ -814,8 +822,8 @@ int s2a_snap_save_changed(const char *dir) {
     // 游戏库里（这一款还没起局、服务层没起）：存档在哪按快照清单记的数据根算（同恢复前核对的做法）
     if (!g_root_hint[0] && !man_get(dir, "数据根", g_root_hint_v, sizeof g_root_hint_v) && g_root_hint_v[0]) root_expand(g_root_hint_v, g_root_hint, sizeof g_root_hint);
     save_dir_hash(cur, &n); return strcmp(want, cur) != 0; }
-// 这一款有没有能用的快照：清单在、且「完整 1」
-int s2a_snap_exists(const char *dir) { char v[16]; if (dir && *dir && s2a_snap_recover(dir)) LOG("即时存档：上次换上没走完，旧快照已从 %s.old 恢复", dir); return dir && *dir && !man_get(dir, "完整", v, sizeof v) && !strcmp(v, "1"); }
+// 这一款有没有能用的快照：清单在、且完整（snap_complete：新键或旧键为 1）
+int s2a_snap_exists(const char *dir) { if (dir && *dir && s2a_snap_recover(dir)) LOG("即时存档：上次换上没走完，旧快照已从 %s.old 恢复", dir); return dir && *dir && snap_complete(dir); }
 static void *snap_req_main(void *a) { snap_take_((const char *)a, 0); free(a); return NULL; }
 int s2a_snap_request_save(const char *dir) {
     int g = s2a_snap_save_gate(); if (g) return g;   // -3 = 这一局请求日志超限、已放弃即时存档（snapsw.c），界面给专门提示
@@ -1010,7 +1018,7 @@ int s2a_snap_restore_check(const char *dir) {
     snap_id id; current_id(&id);
     struct { const char *key, *cur; } it[] = { {"构建号", id.build}, {"宿主二进制", id.exe}, {"程序号", id.prog}, {"窗口", id.win}, {"布局", id.layout}, {"存档目录", id.save} };
     char v[256]; int bad = 0;
-    if (man_get(dir, "完整", v, sizeof v) || strcmp(v, "1")) { LOG("【红】即时存档恢复：%s 没有完整清单（存档中途失败或不是快照目录），拒绝恢复", dir); return -1; }
+    if (!snap_complete(dir)) { LOG("【红】即时存档恢复：%s 没有完整清单（存档中途失败或不是快照目录），拒绝恢复", dir); return -1; }
     for (size_t i = 0; i < sizeof it / sizeof it[0]; i++) {
         if (man_get(dir, it[i].key, v, sizeof v)) { LOG("【红】即时存档恢复：清单缺「%s」，拒绝恢复", it[i].key); bad++; continue; }
         if (strcmp(v, it[i].cur)) {

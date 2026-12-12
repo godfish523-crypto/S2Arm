@@ -443,10 +443,13 @@ public sealed partial class EnvironmentWindow
 
     /// <summary>打开选中这款的出包页：正在出的 / 刚出完的就是这款 → 进度页；别的款在出时打开这款自己的出包页（点开始会排在后面），
     ///   不带到正在出的那款的进度页（玩家反馈：A 在出包时点 B 的出包，进的是 A 的页面）</summary>
-    private void OpenBuild()
+    private void OpenBuild() => OpenBuildPage(showLastResult: true);
+
+    // 右键明确要出包，刚出完也进配置页；上次结果仍可从「查看出包结果」打开。
+    private void OpenBuildPage(bool showLastResult)
     {
         locationsFor = null;   // 出包页每次打开都重读存放位置（剩余空间是当时的）
-        if (packGame?.Id == selectedGame && (packRunning || packState == "succeeded")) { Navigate("progress"); return; }
+        if (packGame?.Id == selectedGame && (packRunning || (showLastResult && packState == "succeeded"))) { Navigate("progress"); return; }
         Navigate("build");
     }
 
@@ -1197,6 +1200,7 @@ public sealed partial class EnvironmentWindow
             {
                 // 收尾第一件事撤作业登记（EndJob 的约定）：下面读结局时再出什么异常，按钮也不会一直灰到重开启动器（#2191）
                 EndJob(front); if (packJob == front) packJob = null;
+                if (!batch) { exportStartSignal?.TrySetResult(false); exportStartSignal = null; }   // 一条事件都没发就收尾 = 没起来（控制口 /build 回 409）
                 if (!exportStepEnded && packGame is not null && !batch)
                 {
                     // 第一步还没结束编排作业就停了：整个作业的结局就是这一款的结局（被拒、已有一个在出、取消、起不来）。
@@ -1216,9 +1220,13 @@ public sealed partial class EnvironmentWindow
         }
     }
 
+    // 控制口 /build 等这次出包作业起来（ControlCommands.ControlExport）：第一条事件 → true；第一步前就收尾 → false
+    private TaskCompletionSource<bool>? exportStartSignal;
+
     /// <summary>编排作业的一条事件（UI 线程）：step 换到这一款、child 喂进度、stepEnded 记这一款的结局</summary>
     private void OnExportEvent(JsonElement e, bool batch)
     {
+        if (!batch) { exportStartSignal?.TrySetResult(true); exportStartSignal = null; }
         ExportStream.Event? ev;
         try { ev = ExportStream.Read(e); }
         catch (LibraryProtocolException error) { if (batch) batchError = error.Message; else packDiagnostics = error.Message; return; }

@@ -222,6 +222,8 @@ enum { RP_PERF_SUBMIT_NS, RP_PERF_COMMIT_NS, RP_PERF_SUBS, RP_PERF_WAIT_NS, RP_P
        RP_PERF_POOL_F_NEW, RP_PERF_POOL_F_BG, RP_PERF_POOL_F_EV, RP_PERF_POOL_F_UPD,
        RP_PERF_POOL_D_SLOTS, RP_PERF_POOL_D_RES_NS, RP_PERF_POOL_D_UPD_NS, RP_PERF_POOL_D_LOCK_NS, RP_PERF_POOL_D_REPLAY,   // 增量组表拆账（12-09 vivo 一款大型 3D 游戏过场后：清零之后增量耗时仍 60 → 1500 ms/帧单调涨，先量再改）：
        //   补的槽数、锁外逐槽解析纳秒、后端换表纳秒、等 g_rmu 与锁内合计纳秒、锁外期间补进来的唤醒条数   // 整表重建的原因：没有同键旧表、换底纪元变了（含建表期间被判作废）、登记事件超日志或全局清空、增量补丁做不成
+       RP_PERF_BUF_CP_SUB, RP_PERF_BUF_CP_FENCE, RP_PERF_BUF_CP_BOTH, RP_PERF_BUF_CP_LAND, RP_PERF_BUF_CP_CLR, RP_PERF_BUF_CP_KB, RP_PERF_BUF_DX_OK, RP_PERF_BUF_DX_GAP, RP_PERF_BUF_DX_LOST, RP_PERF_BUF_DX_CUR, RP_PERF_BUF_DX_FLIGHT,
+         // 直写证明（nvk_mirror_direct_exact）：成立 / 区间记不全 / 历史挤出 / 与本提交相交 / 与还没做完的提交相交   // 池镜像同步没能直写、录成 GPU 拷贝的段数，按原因（rp_buf.c sync_cpu_run）：本次提交已用过这几页（上一次用它的提交已完成）/ 上一次用它的提交没完成 / 两者都是 / 正在落地 / 待折清图重叠；KB：录拷贝的总量
        RP_PERF_N };   // P_CONT：同目标续接命中的 SET_RT 次数；P_CLEARONLY：一笔绘制都没有的通道数；P_PARK：记进挂起表的待折清除条数；BIND_FAST：整组绑定直接沿用没重建；TEX_EPOCH：贴图内容检查按纪元跳过的次数；PC_HIT/MISS：后端开通道缓存命中 / 新建   /* FX_*：做完时要写回游戏内存的提交数，和各类回写的个数（事件 / 计数器报告 / 遮挡事件 / 显卡写缓冲） */   // TEX_UP_*：贴图整张上传的次数与千字节；BUF_SYNC_KB：池镜像同步的千字节   // P_*：通道的构成（见 rp_pass.c rp_pass_end）   // D_*：一笔绘制里各步（见 rp_draw.c）
 void rp_perf_add(int i, uint64_t v);
 // 分时读数抽样（#1103）：一笔绘制取 10 次时钟 + 9 次原子加、一次贴图解析取 3 次、一个通道取 5 次，世界稳态每帧合计约 2.2 万次取时钟，占回放线程约 3%。
@@ -274,14 +276,18 @@ void rp_frame_take(uint64_t *exec_ns, uint64_t *draws, uint64_t *subs);   // 取
 // 这一组只在帧边界由上屏线程取走一次（取即清零），累计点与 rp_perf 的 D_* 同源（见 rp_exec.c 的 fr_perf_project）。
 // 口径：取程序 / 顶点流与索引 / 取贴图视图 / 开通道 / 取管线 / 动态状态 / 绑定 / 后端绘制 / 收尾依次占一笔绘制的整段，
 // 派发是一次计算派发的整段；「后端取与设」「管线缓存写盘」嵌套在取管线里，只细分显示、不再加进合计。
-enum { RP_FR_PROG, RP_FR_PREP, RP_FR_TEX, RP_FR_PASS, RP_FR_PIPE, RP_FR_PGET, RP_FR_DYN, RP_FR_BIND, RP_FR_DRAW, RP_FR_TAIL, RP_FR_DISP, RP_FR_PLC, RP_FR_N };
-int rp_fr_perf_on(void);   // 开关（nvk_hitch_log，进程内缓存一次，与长帧日志同一个值）：关着时帧级分项不做任何累计
+enum { RP_FR_PROG, RP_FR_PREP, RP_FR_TEX, RP_FR_PASS, RP_FR_PIPE, RP_FR_PGET, RP_FR_DYN, RP_FR_BIND, RP_FR_DRAW, RP_FR_TAIL, RP_FR_DISP, RP_FR_PLC, RP_FR_UBF_STEAL_N, RP_FR_UBF_STEAL_B, RP_FR_N };
+int rp_fr_perf_on(void);   // nvk_hitch_log 的采集状态，与长帧日志共用
 void rp_fr_perf_take(uint64_t out[RP_FR_N]);   // [上屏] 取走本帧分项并清零；每帧只调一次（与 rp_frame_take 同一个帧边界）
-int rp_hitch_line(char *b, size_t n, uint64_t gap_ns, uint64_t exec_ns, uint64_t draws, uint64_t subs, const uint64_t fr[RP_FR_N]);   // 长帧行（见 rp_exec.c）
+int rp_hitch_line(char *b, size_t n, uint64_t gap_ns, uint64_t exec_ns, uint64_t draws, uint64_t subs, const uint64_t fr[RP_FR_N]);
+int rp_hitch_mp_line(char *b, size_t n, uint64_t calls, uint64_t pages, uint64_t ns);   // 长帧行（见 rp_exec.c）
 uint64_t rp_sub_serial(void);   // 第几次提交（一次提交内可复用的暂存内容按它判）
+int rp_perf_refresh(void);   // 提交 / 上屏边界更新诊断与长帧开关，返回是否采集五秒窗口
+void rp_perf_replay(int active);   // 帧回放作用域，允许独立采集
 void rp_perf_take(uint64_t out[RP_PERF_N]);
 long rp_sub_tid(void);   // 最近一次提交所在线程（三条时间线：比对是不是上屏那条线程）
 void rp_draw_reset(void);
+int rp_draw_prewarm_c1(void);   // 会话预建 C1 常驻 slab 并逐页预触首 1 MiB（nvk_bind_dq_headroom=1 且 nvk_stg_pretouch=1；幂等、OOM 不锁死）
 void rp_draw_log_arm(int lines);   // 接下来的 lines 笔绘制（含被跳过的）各出一行日志；0 = 关
 
 // 资源同步用的段（见 rp_exec.c）：通常是先于主段提交的前置段；同一资源本次提交里第二次同步时结束当前通道、回到主段。

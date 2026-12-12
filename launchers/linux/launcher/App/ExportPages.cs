@@ -1123,6 +1123,7 @@ public sealed partial class EnvironmentWindow
             {
                 // 收尾第一件事撤作业登记（EndJob 的约定）：下面读结局时再出什么异常，按钮也不会一直灰到重开启动器（#2191）
                 EndJob(front); if (packJob == front) packJob = null;
+                if (!batch) { exportStartSignal?.TrySetResult(false); exportStartSignal = null; }   // 一条事件都没发就收尾 = 没起来（控制口 /build 回 409）
                 if (!exportStepEnded && packGame is not null && !batch)
                 {
                     // 第一步还没结束编排作业就停了：整个作业的结局就是这一款的结局（被拒、已有一个在出、取消、起不来）。
@@ -1142,9 +1143,13 @@ public sealed partial class EnvironmentWindow
         }
     }
 
+    // 控制口 /build 等这次出包作业起来（ControlCommands.ControlExport）：第一条事件 → true；第一步前就收尾 → false
+    private TaskCompletionSource<bool>? exportStartSignal;
+
     /// <summary>编排作业的一条事件（UI 线程）：step 换到这一款、child 喂进度、stepEnded 记这一款的结局</summary>
     private void OnExportEvent(JsonElement e, bool batch)
     {
+        if (!batch) { exportStartSignal?.TrySetResult(true); exportStartSignal = null; }
         ExportStream.Event? ev;
         try { ev = ExportStream.Read(e); }
         catch (LibraryProtocolException error) { if (batch) batchError = error.Message; else packDiagnostics = error.Message; return; }

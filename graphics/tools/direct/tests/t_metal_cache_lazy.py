@@ -16,7 +16,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[4]
 source = (ROOT / 'graphics/tools/direct/dsh/batch/Build.cs').read_text(encoding='utf-8')
-signature = '    public static byte[] Compile(string target, string msl, string name, out string key)'
+signature = '    public static byte[] Compile(string target, string msl, string name, out string key, bool batch = false)'
 assert source.count(signature) == 1, 'Metal.Compile signature must be unique'
 start = source.index(signature)
 brace = source.index('{', start)
@@ -82,9 +82,15 @@ static class Metal {
     public static byte[] Output = new byte[] {1, 2, 3};
     public static int CompilerCalls;
     static void KeepSrc(string target, byte[] lib, byte[] src) {}
+    // 缓存仓条目取库（Build.cs Metal.LibOf：lib 字节或指向产物的 ref）：本测的假仓只有 lib；库名 → 仓键（发布后换引用用）只记不读
+    static byte[] LibOf(Dictionary<string, byte[]> e) => e != null && e.TryGetValue("lib", out var l) ? l : null;
+    static Dictionary<string, byte[]> GetLib(string key) => Store.Get(key);   // 引用键（Build.cs RefKey）本测不出现
+    public static readonly ConcurrentDictionary<string, string> IosKeys = new();
     // 手机编译路数（MetalBackend.cs PhoneLanes）：本测走桌面路径，FixedLanes 恒 false，编译服务被杀的重试分支不进
     static readonly bool FixedLanes = false;
     static class PhoneLanes { public static bool IsServiceKilled(string m) => false; public static void Killed(string m) {} }
+    // metal 内存记账（Build.cs Metal.TakeBudget / GiveBudget，单键超封顶按源码大小记）：本测只测缓存，单线程不会超预算，换成空操作
+    static long TakeBudget(long bytes, bool batch) => 0; static void GiveBudget(long t) {}
 __METHOD__
 }
 static class TestProgram {

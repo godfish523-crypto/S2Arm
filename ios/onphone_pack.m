@@ -570,12 +570,29 @@ static int stage_install(char *why, size_t wn) {
     }
     native_progress(0.9);
     [fm removeItemAtPath:trash error:nil];
-    s2a_cloud_seed_fetch(docs, G.gid, 1);   // 不经电脑出包：同手机直导 .s2arm，补取云端管线种子（后台，立即返回）
     dispatch_async(dispatch_get_main_queue(), ^{ if (s2a_shell_refresh) s2a_shell_refresh(); });
     cverdict("装进游戏库的包", parts, "产物里既没有资源包也没有程序包", NULL);
     return 0;
 fail:
     snprintf(why, wn, "%s", e.localizedDescription.UTF8String ?: "?"); plog("【红】装库失败：%s", e.description.UTF8String); return 1;
+}
+
+// ---- 云端管线种子提前取（12-12） ----
+// 段 7 的跑局知识快照按本机 wire/<号>/ 下的 pso_user.tsv、pso_cloud.tsv 出种子表 R 行（pack/onphone/phone_pack.py phone_pso_sources），随包 pso_manifest.tsv
+//   就是开局的预热清单（graphics/nvn/gfx/nvn/nvn_mtl.m warm_paths）。原先云端种子到装库（段 11）才取、且 games/<号> 不在就不取（ios/cloud_seed.m）：
+//   第一次在手机上出的款段 7 读不到云端种子，预热清单只剩本机记录（新款 = 没有），开局首遇全现编。
+//   改为认出程序号后（段 2 前）建好 wire 目录就取（后台，与段 2–6 并行），段 7 开始前等它收尾；等不到（慢网 / 断网）照常出，只记一行
+static void cloud_seed_early(int s) {
+    if (s != S2A_OPP_SAVEID && s != S2A_OPP_SHADER_BUILD) return;
+    char docs[1024]; s2a_container_docs(docs, sizeof docs);
+    NSString *w = [NSString stringWithFormat:@"%s/games/%s/wire/%s", docs, G.gid, G.gid], *t = [w stringByAppendingPathComponent:@"pso_cloud.tsv"];
+    [NSFileManager.defaultManager createDirectoryAtPath:w withIntermediateDirectories:YES attributes:nil error:nil];
+    // 段 2：总是按 ETag 比对取一次（已有表且下载站没变 = 304）；段 7：表还没有才再取（续跑跳过了段 2，或段 2 那次没取到）
+    if (s == S2A_OPP_SAVEID || ![NSFileManager.defaultManager fileExistsAtPath:t]) s2a_cloud_seed_fetch(docs, G.gid, 0);
+    if (s != S2A_OPP_SHADER_BUILD) return;
+    double t0 = now_s(); int r = s2a_cloud_seed_wait(G.gid, 60);
+    plog("云端管线种子：段 7 前等了 %.1f 秒%s，%s", now_s() - t0, r ? "（到 60 秒还在取，不再等）" : "",
+         [NSFileManager.defaultManager fileExistsAtPath:t] ? "本机有 pso_cloud.tsv，进种子表" : "本机没有 pso_cloud.tsv（没取到），种子表只用本机记录");
 }
 
 // ---- 预建开局管线（段 12，12-10） ----
@@ -651,6 +668,7 @@ static void *runner(void *a) {
             char why[1024] = ""; int rc; NSDictionary *res = nil; double t0 = now_s(); uint64_t pk0 = footprint();
             g_cverdict[0] = 0;
             if (s == S2A_OPP_SHADER_BUILD) { pthread_mutex_lock(&g_mu); G.degrade[0] = 0; pthread_mutex_unlock(&g_mu); }   // 段 7 重跑：降级原因按这一次的结果重算
+            cloud_seed_early(s);
             if (ST[s].kind == K_PY) rc = run_py_stage(s, &res, why, sizeof why);
             else rc = s == S2A_OPP_SIGN ? stage_sign(why, sizeof why) : s == S2A_OPP_INSTALL ? stage_install(why, sizeof why) : stage_prebuild(why, sizeof why);
             pthread_mutex_lock(&g_mu);

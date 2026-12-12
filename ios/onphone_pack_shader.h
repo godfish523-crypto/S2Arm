@@ -78,10 +78,6 @@ int s2a_onphone_build_warm_pair(const char *out_dir, char *err, size_t err_cap);
 //   认包按目录本身：开跑时记下 pdir 的身份，每对编之前核一次；路径上换成了另一份（装库 / 推送 / 重装 / 更新）就停、返回 5，不写 bg_stats、不动新包的 .bg/。
 //   返回 0 = 走完；1 = 没有清单（已编完或这款不需要）；2 = 清单读不出 / 目录打不开；3 = 已有一份在跑；4 = 让路停下；5 = 包换了。调用须在后台线程
 int s2a_onphone_pipelines_bg_run(const char *pdir, const char *seed_dir, int (*yield)(void), char *summary, size_t cap);
-// 出包内编（段 7 写完清单后，「出好了」之前）：同一张清单同一编法，路数按段 7 编译路数控制器同一规则（s2a_onphone_inpack_lanes）；
-//   yield 返回非 0 就停（出包内时间预算用完 / 取消）、返回 4、.bg/ 留给装完后台编接着编；走完返回 0。返回 1 没有清单、3 已有一份在跑
-int s2a_onphone_pipelines_inpack(const char *pdir, int (*yield)(void), char *summary, size_t cap);
-long s2a_onphone_inpack_lanes(char *why, size_t cap);
 
 // 编译路数控制器的宿主探针（Metal.PhoneLanes 经 dlsym 取）：out[0] App 余量 MB、out[1] 整机可用 MB，返回 0；本机核数
 int s2a_onphone_mem_probe(long long out[2]);

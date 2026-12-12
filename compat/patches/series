@@ -744,3 +744,6 @@
 20261211-0142-bsd-fd-table-log.patch
 20261210-2010-maxwell-pixld.patch
 20261210-2056-maxwell-atomcas.patch
+20261208-1241-offline-web-page.patch
+20261209-1522-hmma-ordered-inner-loop.patch
+20261209-1714-hmma-vector-row-loads.patch

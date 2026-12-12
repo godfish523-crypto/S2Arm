@@ -212,6 +212,12 @@ def main():
                        "--endjob-probe", str(Path(temporary) / "out"), "--data-root=" + str(Path(temporary) / "data")], env)
             if "✓ 出包异常收尾撤登记" not in out.stdout:
                 raise RuntimeError("endjob probe did not report success")
+        # #3081：控制口 /build 作业没起来回 409（原先先回 ok）、自动更新连败退避 2→30 分钟（UI.Snapshots/ControlBuildProbe.cs）
+        with tempfile.TemporaryDirectory(prefix="s2arm-control-build-probe-") as temporary:
+            out = run([dotnet, "run", "--project", str(probe), "--no-build", "--configuration", "Release", "--",
+                       "--control-build-probe", str(Path(temporary) / "out"), "--data-root=" + str(Path(temporary) / "data")], env)
+            if "✓ 控制口出包回执与自动更新退避" not in out.stdout:
+                raise RuntimeError("control build probe did not report success")
         # #2191：出包时只挡正在出的那一款，别的款的金手指 / 删除 / 移动照常（UI.Snapshots/PackMutexProbe.cs）
         with tempfile.TemporaryDirectory(prefix="s2arm-pack-mutex-probe-") as temporary:
             out = run([dotnet, "run", "--project", str(probe), "--no-build", "--configuration", "Release", "--",

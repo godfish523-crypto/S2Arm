@@ -142,7 +142,7 @@ int main(void) {
           CK(m >= 0 && t > m, "⑧ snap_read_done：要先问阻塞请求、再放开（%ld / %ld）", m, t); free(b); }
         const char *tk = strstr(s, "static void snap_take_(const char *final_dir, int exit_after) {"); const char *te = tk ? strstr(tk, "\n}\n") : NULL; CK(tk && te, "⑧ 找不到 snap_take_");
         if (tk && te) { size_t len = (size_t)(te - tk); char *b = malloc(len + 1); memcpy(b, tk, len); b[len] = 0;
-          long mod = at(b, "fprintf(f, \"模块数\\t%d\\n\", g_nmod);"), thr = at(b, "冻结到齐_us\\t%d\\n\", nthr"), dmp = at(b, "dump_mem(f, &raw, &comp, &nreg)"), fin = at(b, "完整\\t%d\\n\", t1 - t0");
+          long mod = at(b, "fprintf(f, \"模块数\\t%d\\n\", g_nmod);"), thr = at(b, "冻结到齐_us\\t%d\\n\", nthr"), dmp = at(b, "dump_mem(f, &raw, &comp, &nreg)"), fin = at(b, "man_done(fman, !e);");   // 「完整」标记由 man_done 写（12-11 新键）
           CK(mod >= 0 && thr > mod && dmp > thr && fin > dmp, "⑧ snap_take_：清单前半（模块、线程停法）要在读游戏内存之前写、「完整」在之后写（%ld / %ld / %ld / %ld）", mod, thr, dmp, fin);
           CK(has(b, "g_dm_read_done = exit_after || (tl && *tl == '1') ? NULL : snap_read_done;") && has(b, "g_dm_read_done = NULL;"), "⑧ snap_take_：没按「存完退出 / S2A_SNAP_THAW_LATE=1 不提前放开」设钩子，或用完没清");
           CK(has(b, "int mv = g_early_done ? g_early_mv : s2a_snap_cs_moved();"), "⑧ snap_take_：放开过的这次又在放开后问了阻塞请求");
