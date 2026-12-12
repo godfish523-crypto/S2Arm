@@ -36,6 +36,7 @@
 #include "nvn_plat_vk.h"
 #include "nvn_vk_pipe_warm.h"
 #include "nvn_vk_pipe_demand.h"
+#include "nvn_diag.h"
 
 // 平台件替身：无头表面（lavapipe 没有窗口系统）。交换链、取图、呈现段、信号量与布局都是真的，校验层照查。
 const char *const *nvn_plat_vk_instance_exts(uint32_t *n) {
@@ -90,6 +91,8 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_rp_dep_narrow") && rp_dep_requested >= 0) return rp_dep_requested;
 #endif
     if (!strcmp(name, "nvk_land_readback") && g_land_test_on >= 0) return g_land_test_on;
+    // land 用例按 DQ 调用计数核 begin/end/reset 是否交给录制线程；计数只在 GPUTIME 诊断位开着时累加（nvn_vk_dq.inc DQ_COUNT），这一局两档都开它，「DQ 关着记 0 条」才不是因为没计。
+    if (!strcmp(name, "nvk_diag") && g_land_test_on >= 0) return NVN_DIAG_GPUTIME;
     if (!strcmp(name, "nvk_pool_memo") && g_pool_memo_flag >= 0) return g_pool_memo_flag;
     if (!strcmp(name, "nvk_pool_rec") && g_pool_rec_flag >= 0) return g_pool_rec_flag;
     if (!strcmp(name, "nvk_compute_warm")) return g_compute_warm < 0 ? dflt : g_compute_warm;
@@ -9398,7 +9401,10 @@ static void stg_round(nvn_gpu_buf scratch, int n, uint64_t bytes0, uint64_t step
 }
 static void c202_arm(int std_flag, const char *tag) {
     g_stg_std_flag = std_flag;
-    if (!open_backend_without_tex_upload_pool()) { g_stg_std_flag = -1; return; }
+    g_stg_pretouch_off = 1;
+    const int opened = open_backend_without_tex_upload_pool();
+    g_stg_pretouch_off = 0;
+    if (!opened) { g_stg_std_flag = -1; return; }
     nvn_gpu_buf scratch = make_buf(64, NVN_GPU_MEM_SHARED, NULL);
     uint32_t fence = 1; struct stg_stats s, p;
     int std_on = std_flag != 0;   // 缺省档（-1）与显式 1 都是「只留标准块」
@@ -9489,7 +9495,9 @@ static void c210_wait_returned(uint64_t target, const char *what) {
 static void c210_arm(int batch_on) {
     enum { DST = 24 << 20, A1N = 6292456, A1O = 12, A2N = 100, A2O = 6300000, B1N = 100000, B1O = 7000000, B2N = 300000, B2O = 7200000 };
     g_xfer_batch_off = !batch_on;
+    g_stg_pretouch_off = 1;
     const int opened = open_backend();
+    g_stg_pretouch_off = 0;
     g_xfer_batch_off = 0;
     CHECK(opened, "C210 开会话：batch=%d", batch_on);
     if (!opened) return;
@@ -12457,6 +12465,17 @@ static void test_land_readback(int fail_invalidate) {
     }
     nvn_gpu_vk_test_land_gate(NULL);
     g_land_test_on = -1;
+    {   // 命令缓冲 begin/end 与整池 reset 是否真的交给录制线程：DQ=1 时三类都必须有记录，DQ=0 时一条也不许记。
+        extern uint64_t nvn_vk_dbg_dq_opcnt(const char *name);
+        const uint64_t nb = nvn_vk_dbg_dq_opcnt("begin_command_buffer"), ne = nvn_vk_dbg_dq_opcnt("end_command_buffer"),
+                       nr = nvn_vk_dbg_dq_opcnt("reset_command_pool");
+        if (getenv("S2A_TEST_NVK_DQ"))
+            CHECK(nb > 0 && ne > 0 && nr > 0, "land: DQ 未接管 begin/end/reset（记录 %llu/%llu/%llu）",
+                  (unsigned long long)nb, (unsigned long long)ne, (unsigned long long)nr);
+        else
+            CHECK(nb == 0 && ne == 0 && nr == 0, "land: DQ 关着仍记录了 begin/end/reset（%llu/%llu/%llu）",
+                  (unsigned long long)nb, (unsigned long long)ne, (unsigned long long)nr);
+    }
 }
 
 enum { LAND_PAGE = 4096, LAND_BITMAP_BYTES = 256 * 1024 };
