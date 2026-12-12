@@ -47,6 +47,8 @@
 "cheats.unnamed" = "Sin título";
 "cheats.mac.settings" = "Ajustes del juego";
 "cheats.mac.empty" = "Este juego no tiene trucos";
+"mouse.capture.hint.title" = "Ratón capturado";
+"mouse.capture.hint.body" = "Al mover el ratón se mueve la cámara; pulsa Esc para soltarlo. Para no capturarlo: Controles → Ratón → Al mover el ratón, elige «No hace nada» (solo este juego).";
 "cheats.mac.readError" = "No se pudieron leer los trucos";
 "common.cancel" = "Cancelar";
 "common.delete" = "Borrar";

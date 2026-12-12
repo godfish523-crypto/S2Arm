@@ -46,6 +46,8 @@
 "cheats.unnamed" = "未命名";
 "cheats.mac.settings" = "遊戲設定";
 "cheats.mac.empty" = "此遊戲沒有金手指項目";
+"mouse.capture.hint.title" = "滑鼠已鎖定";
+"mouse.capture.hint.body" = "移動滑鼠用來轉動視角，按 Esc 釋放。不想鎖定：鍵位設定 → 滑鼠 → 移動滑鼠時，選「不起作用」（只改這一款）。";
 "cheats.mac.readError" = "讀不到金手指";
 "common.cancel" = "取消";
 "common.delete" = "刪除";

@@ -47,6 +47,8 @@
 "cheats.unnamed" = "無題";
 "cheats.mac.settings" = "ゲーム設定";
 "cheats.mac.empty" = "このゲームにチートの項目はありません";
+"mouse.capture.hint.title" = "マウスをロックしました";
+"mouse.capture.hint.body" = "マウスを動かすとカメラが回転します。Esc で解除できます。ロックしないようにするには：コントローラー → マウス → マウスを動かすと で「何もしない」を選びます（このゲームだけ）。";
 "cheats.mac.readError" = "チートを読み込めませんでした";
 "common.cancel" = "キャンセル";
 "common.delete" = "削除";
