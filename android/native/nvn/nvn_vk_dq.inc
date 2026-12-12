@@ -974,6 +974,7 @@ DQ_DESTROY(vkDestroyShaderModule, VkShaderModule)
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkFreeDescriptorSets(VkDevice d, VkDescriptorPool p, uint32_t n, const VkDescriptorSet *s) { vk_dq_drain(); return vkFreeDescriptorSets(d, p, n, s); }
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkResetDescriptorPool(VkDevice d, VkDescriptorPool p, VkDescriptorPoolResetFlags f) { vk_dq_drain(); return vkResetDescriptorPool(d, p, f); }
 
+void nvn_vk_dbg_dq_drain(void) { vk_dq_drain(); }   // 用例用：等录制线程做完此刻之前交出的全部调用（begin / end / reset 也入队后，读驱动侧计数前要先等）
 uint64_t nvn_vk_dbg_dq_recs(void) { return __atomic_load_n(&g_dq_recs, __ATOMIC_RELAXED); }   // 用例读：至今交给录制线程的调用数
 uint32_t nvn_vk_dbg_dq_fill_tab(void) { return g_fill_mask + 1u; }   // 用例读：当前会话 FILL_TAB 有效槽数（2048 或 1024）
 int nvn_vk_dbg_dq_hitch_on(void) { return atomic_load_explicit(&g_dq_hitch_log, memory_order_relaxed); }

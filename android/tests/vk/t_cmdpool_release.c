@@ -45,6 +45,7 @@ void nvn_plat_log(int level, const char *component, const char *line) {
     (void)level; fprintf(stderr, "[%s] %s\n", component, line);
 }
 
+void nvn_vk_dbg_dq_drain(void);
 __typeof__(vkAllocateCommandBuffers) __real_vkAllocateCommandBuffers;
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkAllocateCommandBuffers(VkDevice dev, const VkCommandBufferAllocateInfo *info, VkCommandBuffer *out) {
     const VkResult result = __real_vkAllocateCommandBuffers(dev, info, out);
@@ -187,6 +188,7 @@ int main(int argc, char **argv) {
     const uint64_t before = nvn_vk_dbg_dq_recs();
     for (unsigned i = 0; i <= REUSES; i++) nvn_gpu_cmd_abort(begin());
     draw_bursts(argv[1]);
+    nvn_vk_dbg_dq_drain();   // DQ=1 时 vkResetCommandPool 由录制线程异步执行：先等它做完再关计数
     resets.active = 0;
     const uint64_t records = nvn_vk_dbg_dq_recs() - before;
     CHECK("recording mode matches requested DQ", dq_mode ? records > 0 : records == 0);
