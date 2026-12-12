@@ -606,6 +606,13 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b); }
                 snprintf(b, sizeof b, "分时（上传，每帧）：贴图整张上传 %.1f 次共 %.0f KB；池镜像同步 %.0f KB（其中直接写 %.0f KB）；缓冲解析：快路 %.0f 次、逐页慢路 %.0f 次（共查 %.0f 页）、不受写跟踪 %.0f 次（其中本次提交已同步免传 %.0f 次）", (double)pf[RP_PERF_TEX_UP_N] / f, (double)pf[RP_PERF_TEX_UP_KB] / f, (double)pf[RP_PERF_BUF_SYNC_KB] / f, (double)pf[RP_PERF_BUF_SYNC_DIRECT_KB] / f,
                          (double)pf[RP_PERF_BUF_FAST_N] / f, (double)pf[RP_PERF_BUF_SLOW_N] / f, (double)pf[RP_PERF_BUF_PAGES_N] / f, (double)pf[RP_PERF_BUF_NOSPAN_N] / f, (double)pf[RP_PERF_BUF_NOSPAN_FRESH_N] / f);
+                if (pf[RP_PERF_BUF_CP_KB] || pf[RP_PERF_BUF_CP_SUB] || pf[RP_PERF_BUF_CP_FENCE] || pf[RP_PERF_BUF_CP_BOTH] || pf[RP_PERF_BUF_CP_LAND] || pf[RP_PERF_BUF_CP_CLR])
+                { char c[640]; snprintf(c, sizeof c, "分时（镜像录拷贝，每帧）：%.0f KB；没直写的原因：本提交已用 %.1f 段 / 上次提交未完 %.1f / 两者 %.1f / 落地中 %.1f / 清图 %.1f",
+                             (double)pf[RP_PERF_BUF_CP_KB] / f, (double)pf[RP_PERF_BUF_CP_SUB] / f, (double)pf[RP_PERF_BUF_CP_FENCE] / f, (double)pf[RP_PERF_BUF_CP_BOTH] / f, (double)pf[RP_PERF_BUF_CP_LAND] / f, (double)pf[RP_PERF_BUF_CP_CLR] / f);
+                  if (pf[RP_PERF_BUF_DX_OK] || pf[RP_PERF_BUF_DX_GAP] || pf[RP_PERF_BUF_DX_LOST] || pf[RP_PERF_BUF_DX_CUR] || pf[RP_PERF_BUF_DX_FLIGHT])
+                      snprintf(c + strlen(c), sizeof c - strlen(c), "；直写证明：成立 %.1f / 记不全 %.1f / 挤出 %.1f / 撞本提交 %.1f / 撞在跑 %.1f", (double)pf[RP_PERF_BUF_DX_OK] / f,
+                               (double)pf[RP_PERF_BUF_DX_GAP] / f, (double)pf[RP_PERF_BUF_DX_LOST] / f, (double)pf[RP_PERF_BUF_DX_CUR] / f, (double)pf[RP_PERF_BUF_DX_FLIGHT] / f);
+                  nvn_plat_log(NVN_PLAT_LOG_INFO, "present", c); }
                 if (pf[RP_PERF_BUF_LOG_EV] || pf[RP_PERF_BUF_LOG_WORDS] || pf[RP_PERF_BUF_LOG_REBUILD])   // 脏页追加日志（nvk_buf_dirtylog）开着才有
                     snprintf(b + strlen(b), sizeof b - strlen(b), "；脏页日志：事件 %.0f 条、求交看位图 %.0f 字、重建 %.2f 次", (double)pf[RP_PERF_BUF_LOG_EV] / f, (double)pf[RP_PERF_BUF_LOG_WORDS] / f, (double)pf[RP_PERF_BUF_LOG_REBUILD] / f);
                 if (pf[RP_PERF_TEX_UP_PART])   // 线性 CPU 贴图只传脏行（upload_linear_dirty）

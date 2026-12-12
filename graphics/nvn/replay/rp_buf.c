@@ -47,11 +47,15 @@ static int clear_xfer_buf(uint64_t addr, uint64_t len) {
 // path：这份镜像走哪条核对路（建镜像时定，之后不变）：MP_LOG = 脏页追加日志（缺省，开关 nvk_buf_dirtylog=0 可关）；MP_PLAIN = 逐页（日志不可用时的退回路径）。
 // 脏页追加日志（#1501 A②）：stale 每页一位 =「这份镜像里这页是旧的」，stale_sum 每位汇总 stale 的一个字（一位管 64 页，一个字管 4096 页）；
 // log_cur / log_id：这份镜像在池的追加日志里读到哪（nvn_dirty_log_*）。两份镜像各有一套，互不影响。
-enum { MP_PLAIN = 0, MP_LOG = 2, EXACT_RANGES = 64 };
+enum { MP_PLAIN = 0, MP_LOG = 2, EXACT_RANGES = 64, EXACT_HIST = 8 };
 // 本次提交读过的页：按起点排好、互不相交也不相邻的页区间 [lo, hi]（含）。精确记录，不取包络（见 mirror_note_read）。
 struct read_set { uint64_t sub; uint32_t n, cap; uint8_t all; struct { uint64_t lo, hi; } *r; };
 struct byte_range { uint64_t lo, hi; };        // 镜像内半开区间 [lo, hi)
-struct mirror_exact { uint64_t sub; unsigned n; struct byte_range ranges[EXACT_RANGES]; };
+// 精确区间（nvk_mirror_disjoint / nvk_mirror_direct_exact 开时记）：sub / fence / ranges = 当前这次提交里 GPU 对这份镜像读写过的字节区间
+//   （n > EXACT_RANGES = 溢出，当整份都碰过）。hist：之前几次提交的区间表，按栅栏值判它们做没做完（直写证明用，见 mirror_direct_ok）；
+//   lost_fence：挤出 hist 的那些里最大的栅栏值——它做完之前证明一律不成立。
+struct exact_set { uint64_t sub, fence; unsigned n; struct byte_range ranges[EXACT_RANGES]; };
+struct mirror_exact { uint64_t sub, fence; unsigned n; struct byte_range ranges[EXACT_RANGES]; struct exact_set hist[EXACT_HIST]; unsigned hn; uint64_t lost_fence; };
 struct buf_limbo { struct buf_limbo *next; nvn_gpu_buf buf; };
 struct mirror { nvn_gpu_buf buf; struct buf_limbo *lnode; /* 放 buf 时进待放链的节点：和 buf 同时备好，放出路径不分配 */ uint64_t *synced, *sub, *checked; uint64_t seen_map; uint8_t seen_ok, path; uint64_t use_sub, use_fence, prev_fence;
                 uint64_t *stale, *stale_sum; uint64_t log_cur, log_id, alias_sub; uint64_t rd_ser, rd_k;   // rd_*：读数（nvk_draw_same 比对档）：上次读这份镜像日志时的日志序号 / 第几次读
@@ -136,7 +140,9 @@ static void act_del(struct shadow *s) {
     actr_pub();
 }
 static int g_untracked_shadows;   // 不受写跟踪的池里有镜像的个数（原子读写）：为 0（受跟踪的游戏全程如此）时 rp_write_note 不多走一步
-static int g_exact_on, g_exact_unknown, g_exact_mode;   // g_exact_mode：开关 nvk_mirror_disjoint 的值（2 = 鸿蒙扩展：池里有未落地 GPU 写时按区间判，见 mirror_sync_class）   // g_bmu 下，整次提交锁定，拆段不清零
+static int g_exact_on, g_exact_unknown, g_exact_mode, g_exact_direct;   // g_exact_mode：开关 nvk_mirror_disjoint 的值（2 = 鸿蒙扩展：池里有未落地 GPU 写时按区间判，见 mirror_sync_class）；g_exact_direct：开关 nvk_mirror_direct_exact（见 mirror_direct_ok）   // g_bmu 下，整次提交锁定，拆段不清零
+static uint64_t g_exact_gap_fence;   // 区间记不全的提交（没开精确区间 / 碰到未知地址 / 分配失败 / 池映射变了）里最大的栅栏值：它做完之前直写证明一律不成立
+static uint64_t g_exact_last_fence, g_exact_last_pool, g_exact_last_mapping;   // 上一次提交收尾时的栅栏值上界与池代号 / 映射代号（代号变了，之前记的区间按旧映射，作废）
 static uint64_t g_exact_mapping, g_exact_pool;
 static int g_gw_merge_on = -1; static unsigned g_gw_merge_k;   // 开关 nvk_land_merge 的缓存与读取计数（见 rp_buf_gpu_write_note2）
 // 诊断（debug.s2a.nvk_land_check，缺省 0）：GPU 写回落地前查「登记之后游戏有没有写过这一段」——有就是回写盖掉了游戏的新数据（RM-22）。
@@ -216,8 +222,10 @@ void rp_buf_thread_log_mark(void) { g_tl_evin = 0; g_tl_ev_ser = 0; }
 uint64_t rp_buf_thread_ev_ser(void) { return g_tl_ev_ser; }
 void rp_buf_thread_log3(uint64_t *prev_ser, uint64_t *gap) { *prev_ser = g_tl_prev_ser; *gap = g_tl_prev_gap; }   // 最近一次读到事件的那份镜像：它上一次读日志时的序号、两次读之间隔了多少次（全部镜像合计）
 void rp_buf_thread_log2(uint64_t *evin, uint64_t *a, uint64_t *b, uint64_t *cur0, uint64_t *cur1) { *evin = g_tl_evin; *a = g_tl_ev_a; *b = g_tl_ev_b; *cur0 = g_tl_cur0; *cur1 = g_tl_cur1; }   // 落在本池的事件数 / 本线程首条（每次判定前清）/ 最近一次读到事件时游标前后   // 最近一次同步：1 = 日志路，2 = 不受写跟踪的池
-// 现在能不能拿上一笔的解析结果当这一笔的：镜像精确记录开着（每次解析都要登记读范围）就不能
-int rp_buf_reuse_ok(void) { return !__atomic_load_n(&g_exact_on, __ATOMIC_RELAXED); }
+// 现在能不能拿上一笔的解析结果当这一笔的：前移档（nvk_mirror_disjoint）开着就不能（每次解析都要登记读范围）。
+//   只开直写证明（nvk_mirror_direct_exact）时可以：两条复用快路（rp_draw.c ib_reuse_hit、rp_draw_same.inc）都要求提交序号与当初解析时相同，
+//   当初那次解析已在本提交的区间表里登记过这些字节，复用不会漏登记。
+int rp_buf_reuse_ok(void) { return !(__atomic_load_n(&g_exact_on, __ATOMIC_RELAXED) && __atomic_load_n(&g_exact_mode, __ATOMIC_RELAXED)); }
 static void stale_set(struct mirror *m, uint64_t p, uint64_t q) {   // [p, q]（含）置旧
     for (uint64_t w = p >> 6; w <= q >> 6; w++) {
         const uint64_t lo = w == p >> 6 ? (p & 63) : 0, hi = w == q >> 6 ? (q & 63) : 63;
@@ -427,7 +435,15 @@ static inline void mirror_touch(struct mirror *m, uint64_t lo, uint64_t hi) {
         if (!m->exact) { g_exact_unknown = 1; return; }
     }
     struct mirror_exact *x = m->exact;
-    if (x->sub != sub) { x->sub = sub; x->n = 0; }
+    if (x->sub != sub) {
+        if (x->sub && x->n) {   // 上一次提交的区间表进历史（直写证明要看还没做完的提交碰过哪些字节）；槽里挤出的记进 lost_fence
+            struct exact_set *h = &x->hist[x->hn++ % EXACT_HIST];
+            if (h->sub && h->fence > x->lost_fence) x->lost_fence = h->fence;
+            h->sub = x->sub; h->fence = x->fence; h->n = x->n;
+            memcpy(h->ranges, x->ranges, sizeof h->ranges[0] * (x->n < EXACT_RANGES ? x->n : EXACT_RANGES));
+        }
+        x->sub = sub; x->fence = rp_sub_fence(); x->n = 0;
+    }
     if (x->n > EXACT_RANGES) return;
     for (unsigned i = 0; i < x->n;) {
         const struct byte_range r = x->ranges[i];
@@ -881,6 +897,32 @@ static int mirror_sync_class(const struct shadow *s, const struct mirror *m, uin
     return RP_PERF_MIRROR_HOIST;
 }
 
+// 直写证明（开关 debug.s2a.nvk_mirror_direct_exact，缺省 1 开，=0 关）：镜像同步原本因「本提交已用过这几页」或「上一次用它的提交没做完」
+//   录成 GPU 上的拷贝（每组前一道 ALL_COMMANDS 全屏障；12-10 MateBook 抓帧：56 次拷贝只搬 0.06 MB，却占 GPU 周期 22%）。
+//   CPU 现在写镜像，只会被「还没做完的 GPU 活」看见；所以只要 [lo, hi) 与本提交、以及每一次还没做完的提交碰过的字节都不相交，
+//   现在写与按序拷的结果逐字节相同。区间记不全（溢出 / 未知地址 / 没开记录的提交 / 历史挤出）就不成立，照旧录拷贝。
+//   返回 0 成立；否则是 RP_PERF_BUF_DX_* 里的原因。g_bmu 下调用。
+static int exact_set_hits(const struct byte_range *r, unsigned n, uint64_t lo, uint64_t hi) {
+    if (n > EXACT_RANGES) return 1;
+    for (unsigned i = 0; i < n; i++) if (r[i].lo < hi && lo < r[i].hi) return 1;
+    return 0;
+}
+static int mirror_direct_ok(const struct mirror *m, uint64_t lo, uint64_t hi) {
+    const struct mirror_exact *x = m->exact;
+    if (!g_exact_on || g_exact_unknown || !rp_fence_done(g_exact_gap_fence)) return RP_PERF_BUF_DX_GAP;
+    if (nvn_dirty_tracking_unreliable() || g_exact_mapping != nvn_dirty_mapping_generation() || !rp_pool_mirror_epoch || g_exact_pool != rp_pool_mirror_epoch(NULL, 0)) return RP_PERF_BUF_DX_GAP;
+    if (!x) return 0;   // 开着记录以来没有任何提交碰过这份镜像
+    if (!rp_fence_done(x->lost_fence)) return RP_PERF_BUF_DX_LOST;
+    const uint64_t sub = rp_sub_serial();
+    if (x->sub == sub ? exact_set_hits(x->ranges, x->n, lo, hi) : (!rp_fence_done(x->fence) && exact_set_hits(x->ranges, x->n, lo, hi)))
+        return x->sub == sub ? RP_PERF_BUF_DX_CUR : RP_PERF_BUF_DX_FLIGHT;
+    for (unsigned k = 0; k < EXACT_HIST; k++) {
+        const struct exact_set *h = &x->hist[k];
+        if (h->sub && !rp_fence_done(h->fence) && exact_set_hits(h->ranges, h->n, lo, hi)) return RP_PERF_BUF_DX_FLIGHT;
+    }
+    return 0;
+}
+
 // 锁内版：调用方已持有 g_bmu，mem/size 是调用方查好的池。一笔绘制常要解析 3~4 段（顶点流 + 存储缓冲），
 // 逐段各抢一次全局锁时「找池取镜像」在重叠档读到 13.7–16.6 毫秒/帧（5627 次、每次约 2.4 微秒）——
 // 大头是这把锁与完成线程（落地 GPU 写）互抢，所以另给批量入口，一笔绘制只抢一次。
@@ -908,7 +950,18 @@ static inline void sync_cpu_run(struct shadow *s, struct mirror *m, const uint8_
         if (cleared || mirror_read_hit(m, i, j)) last = rp_sub_serial();   // 干净读取也属于本次提交，不得在 GPU 读之前直写镜像
         // 诊断开关 nvk_mirror_no_direct=1（缺省关）：不直写镜像，一律录成 GPU 上按序的拷贝——量「直写时 GPU 还在读这份镜像」类竞争
         static int no_direct = -1; if (no_direct < 0) no_direct = nvn_plat_flag("nvk_mirror_no_direct", 0) != 0;
-        uint8_t *d = !no_direct && last != rp_sub_serial() && rp_fence_done(m->prev_fence) && !landing ? nvn_gpu_buf_cpu(m->buf) : NULL;
+        const int used_here = last == rp_sub_serial(), prev_done = rp_fence_done(m->prev_fence);
+        uint8_t *d = !no_direct && !used_here && prev_done && !landing ? nvn_gpu_buf_cpu(m->buf) : NULL;
+        if (!d && !no_direct && !landing && !cleared && g_exact_direct) {   // 直写证明（nvk_mirror_direct_exact）：碰到的字节都没有还在跑的 GPU 活在用
+            const int why = mirror_direct_ok(m, lo, hi);
+            rp_perf_add(why ? why : RP_PERF_BUF_DX_OK, 1);
+            if (!why) d = nvn_gpu_buf_cpu(m->buf);   // 下面照直写走：写完记本提交用过这几页
+        }
+        if (!d && !no_direct) {   // 读数：没能直写的原因（12-10 抓帧：这些拷贝每组前一道全屏障，占 GPU 22%）
+            rp_perf_add(landing ? RP_PERF_BUF_CP_LAND : cleared ? RP_PERF_BUF_CP_CLR : used_here && !prev_done ? RP_PERF_BUF_CP_BOTH
+                        : used_here ? RP_PERF_BUF_CP_SUB : RP_PERF_BUF_CP_FENCE, 1);
+            rp_perf_add(RP_PERF_BUF_CP_KB, (b - a) / 1024);
+        }
         rec_page(d ? "直写" : "录拷贝", s, m, i, j, d ? 0 : (last == rp_sub_serial() ? 2 : 1));   // 录拷贝 附 2 = 主段（本次提交用过），1 = 前置段
         if (d) {
             uint64_t host_bytes = sync_write(NULL, d, s, m, lo, hi);
@@ -916,7 +969,7 @@ static inline void sync_cpu_run(struct shadow *s, struct mirror *m, const uint8_
             rp_perf_add(RP_PERF_BUF_SYNC_DIRECT_KB, host_bytes / 1024);
         } else {
             // 证明针对实际写入的整组裁剪页，不能只看当前绑定请求的字节。
-            const int classify = g_exact_on && last == rp_sub_serial() && rp_pass_is_open();
+            const int classify = g_exact_on && g_exact_mode && last == rp_sub_serial() && rp_pass_is_open();   // 前移只归 nvk_mirror_disjoint；只开直写证明时不前移
             int result = classify ? mirror_sync_class(s, m, lo, hi) : RP_PERF_MIRROR_FALLBACK;
             if (result == RP_PERF_MIRROR_HOIST) last = 0;   // 仍走 GPU 传输，只移到前置段
             nvn_gpu_cmd xc = rp_xfer_cmd(&last);
@@ -1186,19 +1239,27 @@ void rp_buf_pool_gone(const void *mem) {
 }
 void rp_buf_hold_begin(void) {
     const int mode = (int)nvn_plat_flag("nvk_mirror_disjoint", 0);
-    const int exact = rp_pass_is_open && rp_pool_mirror_epoch && mode != 0;
+    const int direct = nvn_plat_flag("nvk_mirror_direct_exact", 1) != 0;   // 缺省开（12-10：lavapipe 同步校验 + 负对照 + MateBook 同位截图）
+    const int exact = rp_pass_is_open && rp_pool_mirror_epoch && (mode != 0 || direct);
     pthread_mutex_lock(&g_bmu);
     alias_reap();
     g_hold = 1; g_hold_tid = pthread_self();
-    g_exact_on = exact; g_exact_mode = mode; g_exact_unknown = 0;
+    g_exact_on = exact; g_exact_mode = mode; g_exact_unknown = 0; g_exact_direct = exact && direct;
     if (exact) {
         g_exact_pool = rp_pool_mirror_epoch(NULL, 0);
         g_exact_mapping = nvn_dirty_mapping_generation();
+        // 池代号 / 映射代号自上次提交以来变了：之前各次提交记的区间是旧映射下的，还在跑的那些一律当记不全
+        if ((g_exact_last_pool && g_exact_last_pool != g_exact_pool) || (g_exact_last_mapping && g_exact_last_mapping != g_exact_mapping))
+            if (g_exact_last_fence > g_exact_gap_fence) g_exact_gap_fence = g_exact_last_fence;
     }
     pthread_mutex_unlock(&g_bmu);
 }
 void rp_buf_hold_end(void) {
     pthread_mutex_lock(&g_bmu);
+    { const uint64_t f = rp_sub_fence();   // 本次提交的栅栏值上界（已交时 g_fence 已推进，取值偏大只会让证明多等，不会错）
+      if ((!g_exact_on || g_exact_unknown) && f > g_exact_gap_fence) g_exact_gap_fence = f;   // 这次提交区间记不全
+      if (g_exact_on) { g_exact_last_pool = g_exact_pool; g_exact_last_mapping = g_exact_mapping; }
+      g_exact_last_fence = f; }
     g_hold = 0; g_exact_on = 0;
     struct buf_limbo *take = g_limbo; g_limbo = NULL;
     pthread_mutex_unlock(&g_bmu);

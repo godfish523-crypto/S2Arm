@@ -16,6 +16,8 @@ static _Thread_local int pause_after_pin;
 
 size_t nvn_dirty_page_size(void) { return PAGE; }
 int rp_pass_is_open(void) { return 0; }
+uint64_t rp_sub_fence(void) { return 0; }   // 池镜像直写证明 / 改名（rp_buf.c hold 段）记栅栏；本测试只测别名 RCU
+uint64_t nvn_dirty_mapping_generation(void) { return 1; }
 uint64_t rp_pool_mirror_epoch(const uint8_t *mem, uint64_t size) { (void)mem; (void)size; return 0; }
 void nvn_gpu_buf_release(nvn_gpu_buf buf, nvn_gpu_retired_fn retired, void *user) {
     (void)buf;
