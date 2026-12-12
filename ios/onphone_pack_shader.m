@@ -249,7 +249,7 @@ static S2ABpLane *g_lane0;   // 出包里逐对调（s2a_onphone_build_base_pipe
 // 顶点库缓存（12-09）：原先每对都从源码现编顶点库，同一支顶点配多少个片元就编多少遍；按源码 sha256 缓存（库可跨 MTL4Compiler 复用、归档只收管线二进制）。
 //   12-10 起按最近使用淘汰（LRU），总量按源码字节计、上限 S2A_BG_VS_CACHE_BYTES（缺省 256 MB；一段批库源码约 0.5 MB，载入后常驻约 0.54 MB，Mac 实测 32 段）。
 //   原先满 256 份整个清空：清单按片元段排、段内顶点段来回切，顶点段多于 256 时反复重编（按材质配对的 1.8 万对模拟要编 5050 次，放得下全部 352 段时 352 次）。
-//   片元库不用 LRU：清单片元段在外层（shader_build.py 排序），一段在一路里是连着的，单槽就是每段编一次；反过来顶点在外层，片元有两三千段、放不下，要重编上万次。
+//   片元库每路单槽 + 各路共用一份按字节 LRU 的缓存（见 g_fs_libs）：清单片元段在外层，一段在一路里是连着的，单槽就是每段编一次；被切到几路时共用缓存兜住。
 //   各路共用，锁只护字典，编译在锁外（两路同时缺同一份各编各的，后到的覆盖，结果相同）
 // 逐对分步计时（12-10：拆「每对 0.5 秒」花在哪）：顶点库编 / 片元库编 / 建管线 / 归档（落盘 + lzfse + 写）各自累计微秒与次数，各路共用、原子累加；
 //   bg_run 开头清零，bg_stats.json 的 step 记下（微秒）。只计成功走完的那一步
@@ -264,8 +264,16 @@ static os_unfair_lock g_vs_mu = OS_UNFAIR_LOCK_INIT;
 static uint64_t vs_cache_cap(void) { const char *e = getenv("S2A_BG_VS_CACHE_BYTES"); long long v = e ? atoll(e) : 0; return v > 0 ? (uint64_t)v : 256ull << 20; }
 static void vs_init(void) { if (!g_vs_libs) { g_vs_libs = [NSMutableDictionary dictionary]; g_vs_order = [NSMutableArray array]; g_vs_bytes = [NSMutableDictionary dictionary]; g_vs_total = 0; } }   // 调用方持 g_vs_mu
 static void vs_touch(NSData *k) { [g_vs_order removeObject:k]; [g_vs_order addObject:k]; }   // 调用方持 g_vs_mu
+// 片元库各路共用缓存（12-11）：每路单槽之外再按源码 sha256 共用一份、按源码字节 LRU（上限 S2A_BG_FS_CACHE_BYTES，缺省 64 MB ≈ 一百多段批库）。
+//   同一片元段的对被单元上限切到几路时（1535 对时约 32 对一单元），各路不再各编一遍；锁只护字典，编译在锁外（同顶点库）
+static NSMutableDictionary<NSData *, id<MTLLibrary>> *g_fs_libs; static NSMutableArray<NSData *> *g_fs_order;
+static NSMutableDictionary<NSData *, NSNumber *> *g_fs_bytes; static uint64_t g_fs_total;
+static uint64_t fs_cache_cap(void) { const char *e = getenv("S2A_BG_FS_CACHE_BYTES"); long long v = e ? atoll(e) : 0; return v > 0 ? (uint64_t)v : 64ull << 20; }
+static void fs_init(void) { if (!g_fs_libs) { g_fs_libs = [NSMutableDictionary dictionary]; g_fs_order = [NSMutableArray array]; g_fs_bytes = [NSMutableDictionary dictionary]; g_fs_total = 0; } }   // 调用方持 g_vs_mu
+static void fs_touch(NSData *k) { [g_fs_order removeObject:k]; [g_fs_order addObject:k]; }   // 调用方持 g_vs_mu
+static void fs_drop_all(void) { g_fs_libs = nil; g_fs_order = nil; g_fs_bytes = nil; g_fs_total = 0; }   // 调用方持 g_vs_mu
 
-void s2a_onphone_build_base_pipeline_end(void) { g_lane0 = nil; os_unfair_lock_lock(&g_vs_mu); g_vs_libs = nil; g_vs_order = nil; g_vs_bytes = nil; g_vs_total = 0; os_unfair_lock_unlock(&g_vs_mu); }
+void s2a_onphone_build_base_pipeline_end(void) { g_lane0 = nil; os_unfair_lock_lock(&g_vs_mu); g_vs_libs = nil; g_vs_order = nil; g_vs_bytes = nil; g_vs_total = 0; fs_drop_all(); os_unfair_lock_unlock(&g_vs_mu); }
 
 // 拉取式顶点 MSL 加上固定 top-level 拉取头（生成 _bp 壳的替身：这里直接以编译入口的
 // 名字重建函数，不依赖拉取库容器——MSL 里 main0/main0_d 已是翻译器出的拉取入口）
@@ -335,8 +343,13 @@ static int build_pipeline_pair(S2ABpLane *L,
         unsigned char fsha[CC_SHA256_DIGEST_LENGTH];
         CC_SHA256(fs_msl, (CC_LONG)fs_msl_len, fsha);
         id<MTLLibrary> flib = nil;
+        NSData *fk = [NSData dataWithBytes:fsha length:sizeof fsha];
         if (L->fsLib && !memcmp(fsha, L->fsSha, sizeof fsha)) flib = L->fsLib;
         else {
+            os_unfair_lock_lock(&g_vs_mu); fs_init(); flib = g_fs_libs[fk]; if (flib) fs_touch(fk); os_unfair_lock_unlock(&g_vs_mu);
+            if (flib) { L->fsLib = flib; memcpy(L->fsSha, fsha, sizeof fsha); }
+        }
+        if (!flib) {
             L->fsLib = nil;
             MTL4LibraryDescriptor *fld = [MTL4LibraryDescriptor new];
             fld.source = [[NSString alloc] initWithBytes:fs_msl length:fs_msl_len encoding:NSUTF8StringEncoding];
@@ -353,6 +366,17 @@ static int build_pipeline_pair(S2ABpLane *L,
             st_add(ST_FS, tf);
             L->fsLib = flib;
             memcpy(L->fsSha, fsha, sizeof fsha);
+            os_unfair_lock_lock(&g_vs_mu); fs_init();
+            if (!g_fs_libs[fk]) {
+                uint64_t cap = fs_cache_cap();
+                while (g_fs_order.count && g_fs_total + fs_msl_len > cap) {
+                    NSData *old = g_fs_order.firstObject; [g_fs_order removeObjectAtIndex:0];
+                    g_fs_total -= g_fs_bytes[old].unsignedLongLongValue; [g_fs_bytes removeObjectForKey:old]; [g_fs_libs removeObjectForKey:old];
+                }
+                g_fs_bytes[fk] = @(fs_msl_len); g_fs_total += fs_msl_len;
+            }
+            g_fs_libs[fk] = flib; fs_touch(fk);
+            os_unfair_lock_unlock(&g_vs_mu);
         }
         // 函数描述符（照探针 fdesc4）
         // 拉取入口的真名：批库（12-09 起 _bp 按批合编）里是 s<顶点键前 16 位>_<入口>，逐键编 / 旧包就是入口本名（同设备 nvn_hybrid.inc pull_fn）；
@@ -520,28 +544,36 @@ int s2a_onphone_build_warm_pair(const char *out_dir, char *err, size_t err_cap) 
 //   产物先编进本路的临时目录，再经目录句柄 renameat 放进这一份包；bg_stats 与删 .bg/ 也经句柄做——在编的那一对完成时包已换，落进的也是旧的那份。
 static pthread_mutex_t g_bg_mu = PTHREAD_MUTEX_INITIALIZER;
 
-// R 行 = pso_skey 十六进制：前 24 字节顶点键串、再 24 字节片元键串（C 字符串「<16 位键>_b」，同 base_pipelines.py seed_pairs）
-static void bg_seed_pairs(NSString *f, NSMutableSet<NSString *> *out) {
+// 种子行（R / F）= pso_skey 十六进制：前 24 字节顶点键串、再 24 字节片元键串（C 字符串「<16 位键>_b」，同 base_pipelines.py seed_pairs）→「顶点\t片元」大写；认不出 → nil
+static NSString *bg_seed_key(const char *h) {
+    char k[2][25];
+    for (int i = 0; i < 48; i++) { unsigned v; if (sscanf(h + 2 * i, "%2x", &v) != 1) return nil; k[i / 24][i % 24] = (char)v; }
+    k[0][24] = k[1][24] = 0;
+    size_t n0 = strnlen(k[0], 24), n1 = strnlen(k[1], 24);
+    if (n0 == 18 && !strcmp(k[0] + 16, "_b")) k[0][16] = 0, n0 = 16;
+    if (n1 == 18 && !strcmp(k[1] + 16, "_b")) k[1][16] = 0, n1 = 16;
+    return n0 == 16 && n1 == 16 ? [NSString stringWithFormat:@"%s\t%s", k[0], k[1]].uppercaseString : nil;
+}
+// 编的先后（12-11 首遇先后，按片元源码分组，见 bg_run_locked）：开局标记 F 行（「F\t<键>\t<第一次用到的帧号>」，pso_seed / nvn_mtl.m warm_front_apply）按帧号排最前——开局要用的先编；
+//   其余 R 行按它在各种子表里第一次出现的先后（名次 = 1e9 + 序号，排在全部 F 行之后）。同一对取最小名次。*seq：跨文件累计的 R 行序号
+static void bg_seed_rank(NSString *f, NSMutableDictionary<NSString *, NSNumber *> *rank, long long *seq) {
     NSData *d = [NSData dataWithContentsOfFile:f options:NSDataReadingMappedIfSafe error:nil];
     if (!d.length) return;
     NSString *t = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
     for (NSString *l in [t componentsSeparatedByString:@"\n"]) {
-        if (l.length < 2 + 96 || ![l hasPrefix:@"R\t"]) continue;
-        const char *h = l.UTF8String + 2; char k[2][25]; int bad = 0;
-        for (int i = 0; i < 48 && !bad; i++) {
-            unsigned v; if (sscanf(h + 2 * i, "%2x", &v) != 1) { bad = 1; break; }
-            k[i / 24][i % 24] = (char)v;
-        }
-        if (bad) continue;
-        k[0][24] = k[1][24] = 0;
-        size_t n0 = strnlen(k[0], 24), n1 = strnlen(k[1], 24);
-        if (n0 == 18 && !strcmp(k[0] + 16, "_b")) k[0][16] = 0, n0 = 16;
-        if (n1 == 18 && !strcmp(k[1] + 16, "_b")) k[1][16] = 0, n1 = 16;
-        if (n0 == 16 && n1 == 16) [out addObject:[NSString stringWithFormat:@"%s\t%s", k[0], k[1]].uppercaseString];
+        if (l.length < 2 + 96 || !([l hasPrefix:@"R\t"] || [l hasPrefix:@"F\t"])) continue;
+        NSString *k = bg_seed_key(l.UTF8String + 2); if (!k) continue;
+        long long r;
+        if ([l hasPrefix:@"F\t"]) {
+            NSArray<NSString *> *c = [l componentsSeparatedByString:@"\t"];
+            if (c.count < 3 || !c[2].length) continue;   // 没帧号的 F 行不算（pso_seed 同样不收）
+            r = c[2].longLongValue; if (r < 0) continue;
+        } else r = 1000000000LL + (*seq)++;
+        NSNumber *o = rank[k]; if (!o || r < o.longLongValue) rank[k] = @(r);
     }
 }
 
-static int bg_run_locked(const char *pdir, const char *seed_dir, int (*yield)(void), char *summary, size_t cap) {
+static int bg_run_locked(const char *pdir, const char *seed_dir, int (*yield)(void), long want_lanes, const char *label, const char *pack_progress, char *summary, size_t cap) {
     NSString *P = @(pdir), *bg = [P stringByAppendingPathComponent:@".bg"], *plan = [bg stringByAppendingPathComponent:@"plan.tsv"];
     @autoreleasepool {
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
@@ -559,12 +591,23 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, int (*yield)(vo
             NSArray<NSString *> *c = [l componentsSeparatedByString:@"\t"];   // 顶点键 片元键 拉取入口 片元入口 顶点源码 sha 片元源码 sha
             if (c.count >= 6) [rows addObject:c];
         }
-        NSMutableSet<NSString *> *seed = [NSMutableSet set];
-        if (seed_dir) for (NSString *n in @[@"pso_user.tsv", @"pso_cloud.tsv"]) bg_seed_pairs([@(seed_dir) stringByAppendingPathComponent:n], seed);
-        bg_seed_pairs([P.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_manifest.tsv"], seed);
-        NSMutableArray *first = [NSMutableArray array], *rest = [NSMutableArray array];
+        NSMutableDictionary<NSString *, NSNumber *> *rank = [NSMutableDictionary dictionary]; long long seq = 0;
+        if (seed_dir) for (NSString *n in @[@"pso_user.tsv", @"pso_cloud.tsv"]) bg_seed_rank([@(seed_dir) stringByAppendingPathComponent:n], rank, &seq);
+        bg_seed_rank([P.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_manifest.tsv"], rank, &seq);
+        NSMutableArray<NSArray<NSString *> *> *first = [NSMutableArray array], *rest = [NSMutableArray array];
         for (NSArray<NSString *> *c in rows)
-            [([seed containsObject:[NSString stringWithFormat:@"%@\t%@", c[0], c[1]].uppercaseString] ? first : rest) addObject:c];
+            [(rank[[NSString stringWithFormat:@"%@\t%@", c[0], c[1]].uppercaseString] ? first : rest) addObject:c];
+        // 种子对按片元源码分组：组按组内最小名次（首遇先后）排，组内按名次——片元源码是整段批库（约 0.5 MB），每路单槽缓存，
+        //   相邻两对换片元就要重编一次；严格按名次排几乎每对都换（12-11 实机出包内编 6 路 301 秒只编 589 对，每对 3 秒），分组后同组只编一次
+        long long (^rk)(NSArray<NSString *> *) = ^long long (NSArray<NSString *> *c) { return rank[[NSString stringWithFormat:@"%@\t%@", c[0], c[1]].uppercaseString].longLongValue; };
+        NSMutableDictionary<NSString *, NSNumber *> *gmin = [NSMutableDictionary dictionary];
+        for (NSArray<NSString *> *c in first) { long long r = rk(c); NSNumber *o = gmin[c[5]]; if (!o || r < o.longLongValue) gmin[c[5]] = @(r); }
+        [first sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSArray<NSString *> *x, NSArray<NSString *> *y) {   // 同名次保清单原序
+            long long gx = gmin[x[5]].longLongValue, gy = gmin[y[5]].longLongValue;
+            if (gx != gy) return gx < gy ? NSOrderedAscending : NSOrderedDescending;
+            if (![x[5] isEqualToString:y[5]]) return [x[5] compare:y[5]];   // 两组最小名次相同：按片元源码定个先后，不让两组交错
+            long long a = rk(x), b = rk(y);
+            return a < b ? NSOrderedAscending : a > b ? NSOrderedDescending : NSOrderedSame; }];
         NSUInteger nseed = first.count; [first addObjectsFromArray:rest];
         NSString *src = [bg stringByAppendingPathComponent:@"src"];
         __block _Atomic(size_t) ok = 0, have = 0, fail = 0, nosrc = 0, done = 0; __block _Atomic(int) stop = 0, swapped = 0; char first_err[400] = "", *fe = first_err;
@@ -573,6 +616,7 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, int (*yield)(vo
         //   单元另设大小上限（每路约 8 个单元）：单阶段程序的款（每个顶点着色器配同一个覆盖片元，graphics 侧 SeparablePairs）整张清单只有一种片元源码，
         //   只按片元切 = 1 个单元 = 只开 1 路（12-09 真机冷态 4021 对 1 路 2031 秒）。切开的代价是每段在领它的那路多编一次同一个片元
         long lanes = (long)NSProcessInfo.processInfo.activeProcessorCount / 2; if (lanes > 4) lanes = 4;
+        if (want_lanes > 0) lanes = want_lanes;   // 出包内编（s2a_onphone_pipelines_inpack）：按段 7 路数控制器同一规则算好的
         const char *le = getenv("S2A_BG_LANES"); if (le && atol(le) > 0) lanes = atol(le);
         if (lanes < 1) lanes = 1;
         NSUInteger umax = (first.count + (NSUInteger)lanes * 8 - 1) / ((NSUInteger)lanes * 8); if (umax < 1) umax = 1;
@@ -587,7 +631,11 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, int (*yield)(vo
         int pfdw = openat(pfd, "bg_progress.tsv", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         __block FILE *pf = pfdw >= 0 ? fdopen(pfdw, "w") : NULL;
         size_t step = first.count / 100 ? first.count / 100 : 1; __block time_t last = 0; __block os_unfair_lock pmu = OS_UNFAIR_LOCK_INIT;
-        void (^prog)(size_t) = ^(size_t d) { if (pf) { fprintf(pf, "%lld\t装完后台编·基础管线\t%zu\t%zu\n", (long long)time(NULL), d, (size_t)first.count); fflush(pf); last = time(NULL); } };
+        __block FILE *pp = pack_progress && pack_progress[0] ? fopen(pack_progress, "a") : NULL;   // 出包内编：同一行也追加进出包进度文件（S2A_PROGRESS），宿主按分步「直连库·基础管线」折段内比例与剩余
+        void (^prog)(size_t) = ^(size_t d) {
+            if (pf) { fprintf(pf, "%lld\t%s\t%zu\t%zu\n", (long long)time(NULL), label, d, (size_t)first.count); fflush(pf); }
+            if (pp) { fprintf(pp, "%lld\t%s\t%zu\t%zu\n", (long long)time(NULL), label, d, (size_t)first.count); fflush(pp); }
+            last = time(NULL); };
         prog(0);
         __block _Atomic(NSUInteger) next = 0;
         dispatch_apply((size_t)lanes, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t lane) {
@@ -623,11 +671,12 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, int (*yield)(vo
                 }
             }
         });
-        os_unfair_lock_lock(&g_vs_mu); g_vs_libs = nil; os_unfair_lock_unlock(&g_vs_mu);
+        os_unfair_lock_lock(&g_vs_mu); g_vs_libs = nil; fs_drop_all(); os_unfair_lock_unlock(&g_vs_mu);
         double secs = CFAbsoluteTimeGetCurrent() - t0;
         [NSFileManager.defaultManager removeItemAtPath:stage0 error:nil];
         if (atomic_load(&swapped) || swapped_now()) {   // 换包：路径上已是另一份，这一轮作废——不写 bg_stats、不删 .bg/（新包的），由新包自己起一轮
             if (pf) fclose(pf);
+            if (pp) fclose(pp);
             close(pfd);
             if (summary) snprintf(summary, cap, "后台基础管线：包换了（%s 不再是开跑时那一份），停在 %zu/%zu 对，这一轮作废，不写统计、不动新包的清单；%ld 路、用时 %.1f 秒",
                                   pdir, (size_t)done, (size_t)first.count, lanes, secs);
@@ -636,6 +685,7 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, int (*yield)(vo
         }
         if (atomic_load(&stop)) {   // 让路：不写 bg_stats、不删 .bg/（已出的对下次按「已有输出」跳过）
             if (pf) fclose(pf);
+            if (pp) fclose(pp);
             close(pfd);
             if (summary) snprintf(summary, cap, "后台基础管线：让路给出包，停在 %zu/%zu 对（编成 %zu、已有 %zu、编不成 %zu、缺源码 %zu），清单留着下次接着编；%ld 路、用时 %.1f 秒",
                                   (size_t)done, (size_t)first.count, (size_t)ok, (size_t)have, (size_t)fail, (size_t)nosrc, lanes, secs);
@@ -644,6 +694,7 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, int (*yield)(vo
         }
         prog(first.count);
         if (pf) fclose(pf);
+        if (pp) fclose(pp);
         // 走完一遍：统计落盘（判官 / 诊断读），删 .bg/（编不成 / 缺源码的对留给运行时首遇后台现建，不无限重试）
         NSDictionary *st = @{@"n": @(first.count), @"seed_first": @(nseed), @"built": @((size_t)ok), @"had": @((size_t)have), @"fail": @((size_t)fail), @"nosrc": @((size_t)nosrc),
                              @"secs": @(secs), @"lanes": @(lanes), @"at": @((long long)time(NULL)), @"first_err": @(first_err),
@@ -673,8 +724,39 @@ int s2a_onphone_pipelines_bg_run(const char *pdir, const char *seed_dir, int (*y
     if (summary && cap) summary[0] = 0;
     if (!pdir || ![NSFileManager.defaultManager fileExistsAtPath:[@(pdir) stringByAppendingPathComponent:@".bg/plan.tsv"]]) return 1;
     if (pthread_mutex_trylock(&g_bg_mu)) return 3;
-    int rc = bg_run_locked(pdir, seed_dir, yield, summary, cap);
+    int rc = bg_run_locked(pdir, seed_dir, yield, 0, "装完后台编·基础管线", NULL, summary, cap);
     pthread_mutex_unlock(&g_bg_mu);
+    return rc;
+}
+
+// 出包内编（12-11 定：随包基础管线在「出好了」之前编进包里——出包时屏幕常亮、手机本就满负荷，玩家出完马上玩就查得中）：
+//   同一张清单、同一个编法（bg_run_locked：已有输出跳过、种子对按首遇先后在前），每对之前问 yield（调用方：出包内时间预算用完 / 暂停阻塞 / 取消 → 让）。
+//   让了就停、返回 4，.bg/ 留着，装进游戏库后照旧由装完后台编接着编（已出的对跳过）；走完返回 0、删 .bg/。
+//   路数按段 7 编译路数控制器同一规则（graphics/tools/direct/dsh/batch/MetalBackend.cs Metal.PhoneLanes.Target）开头算一次：
+//   整机可用一半放得下「服务底座 215 + 每路 215 MB」、App 余量低于 600 MB 收到 1 路、上限本机核数（S2A_PHONE_MCS_BASE_MB / _LANE_MB / S2A_PHONE_APP_RESERVE_MB 同名可改）
+long s2a_onphone_inpack_lanes(char *why, size_t cap) {
+    long long m[2] = {0, 0}; s2a_onphone_mem_probe(m);
+    long cores = s2a_onphone_cpu_cores(); if (cores < 1) cores = 1;
+    long bas = getenv("S2A_PHONE_MCS_BASE_MB") && atol(getenv("S2A_PHONE_MCS_BASE_MB")) > 0 ? atol(getenv("S2A_PHONE_MCS_BASE_MB")) : 215;
+    long lane = getenv("S2A_PHONE_MCS_LANE_MB") && atol(getenv("S2A_PHONE_MCS_LANE_MB")) > 0 ? atol(getenv("S2A_PHONE_MCS_LANE_MB")) : 215;
+    long rsv = getenv("S2A_PHONE_APP_RESERVE_MB") && atol(getenv("S2A_PHONE_APP_RESERVE_MB")) > 0 ? atol(getenv("S2A_PHONE_APP_RESERVE_MB")) : 600;
+    long t;
+    if (m[0] <= 0 && m[1] <= 0) { t = cores < 2 ? cores : 2; if (why) snprintf(why, cap, "宿主探针读不到余量，按 2 路"); return t; }
+    long by_sys = m[1] > 0 ? (m[1] / 2 - bas) / lane : cores; if (by_sys < 1) by_sys = 1;
+    long by_app = m[0] < rsv ? 1 : cores;
+    t = by_sys < by_app ? by_sys : by_app; if (t > cores) t = cores; if (t < 1) t = 1;
+    if (why) snprintf(why, cap, "App 余量 %lld MB、整机可用 %lld MB（一半按服务底座 %ld + 每路 %ld MB 算 %ld 路；App 余量%s），上限 %ld 核",
+                      m[0], m[1], bas, lane, by_sys, by_app == 1 ? "低于预留收到 1 路" : "够", cores);
+    return t;
+}
+int s2a_onphone_pipelines_inpack(const char *pdir, int (*yield)(void), char *summary, size_t cap) {
+    if (summary && cap) summary[0] = 0;
+    if (!pdir || ![NSFileManager.defaultManager fileExistsAtPath:[@(pdir) stringByAppendingPathComponent:@".bg/plan.tsv"]]) return 1;
+    if (pthread_mutex_trylock(&g_bg_mu)) return 3;
+    char why[400] = ""; long lanes = s2a_onphone_inpack_lanes(why, sizeof why);
+    int rc = bg_run_locked(pdir, NULL, yield, lanes, "直连库·基础管线", getenv("S2A_PROGRESS"), summary, cap);
+    pthread_mutex_unlock(&g_bg_mu);
+    if (summary && cap) { size_t n = strlen(summary); snprintf(summary + n, cap - n, "；路数依据：%s", why); }
     return rc;
 }
 

@@ -124,12 +124,24 @@ public sealed partial class EnvironmentWindow
         return connectedFolder is not null && libraryId is not null;
     }
 
-    private ControlReply ControlExport(LibraryGame game, bool spaceOverride = false)
+    /// <summary>控制口没有「确认页」可点：Linux 缺离线着色器时要请求显式带 withoutShaders: true 才出（同界面确认页选「仍然出包」），
+    /// 否则 409 说明缺什么、怎么装。只出安卓（不编 Metal）不问</summary>
+    private ControlReply? ControlShaderGate(bool withoutShaders, bool androidOnly = false)
+    {
+        if (androidOnly || !NeedsShaderConfirm) return null;
+        if (!withoutShaders) return ControlReply.Bad(NoShadersWhy, 409);
+        shadersAcknowledged = true;
+        return null;
+    }
+
+    internal const string NoShadersWhy = "这台电脑没装好离线着色器（Darling + Apple Metal Toolchain），出的 iPhone / iPad 包不带着色器库、游戏里首次遇到的画面现编，前几分钟会卡。"
+        + "先去「设置 → 离线着色器」点「下载并安装离线着色器」；确实要不带着色器库出，请求里加 withoutShaders: true";
+
+    private ControlReply ControlExport(LibraryGame game, bool spaceOverride = false, bool withoutShaders = false)
     {
         selectedGame = game.Id;
         if (ExportStops(game) && ExportBlocker(game) is { } why) return ControlReply.Bad(why, 409);
-        // 控制口没有「确认页」可点：Linux 缺离线着色器时照常出包（作业日志里记 direct_skipped），不弹模态框卡住调用方。
-        shadersAcknowledged = true;
+        if (ControlShaderGate(withoutShaders, exportAndroid && !exportIos && !exportTv) is { } gate) return gate;
         StartPack(game, spaceOverride);
         return ControlReply.Ok();
     }
@@ -185,7 +197,7 @@ public sealed partial class EnvironmentWindow
                 return ControlReply.Ok();
             }
             case ("POST", "/ipa"):
-                return ControlGame(r) is { } ipaGame ? ControlExport(ipaGame, r.Flag("spaceOverride")) : NoGame;
+                return ControlGame(r) is { } ipaGame ? ControlExport(ipaGame, r.Flag("spaceOverride"), r.Flag("withoutShaders")) : NoGame;
             case ("POST", "/selfsign"):   // 同游戏库「导出自签包」（同 Mac 控制口）
                 if (ControlBusy) return Busy();
                 if (ControlGame(r) is not { } selfSignGame) return NoGame;
@@ -194,6 +206,7 @@ public sealed partial class EnvironmentWindow
             case ("POST", "/batch"):   // 批量出包（同 Mac 控制口、同界面清单页）：建批次后一款接一款地出，进度看 GET /state 的 batch
             {
                 if (ControlBusy || batchRunning) return Busy();
+                if (ControlShaderGate(r.Flag("withoutShaders")) is { } shaderGate) return shaderGate;
                 if (batchState is { Summary.Done: false })   // 上一批暂停着 / 没出完：不盖掉（审计 P2-270，同 Mac）
                     return ControlReply.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "上一批还没出完：在 S2Arm 的批量出包页「重试」/「继续」，或点「完成」清掉再建" }, 409);
                 var (want, why) = BatchClient.ControlGames(r.Body);
@@ -215,7 +228,7 @@ public sealed partial class EnvironmentWindow
             case ("POST", "/build"):
                 switch (r.Text("target") ?? "ios")
                 {
-                    case "ios" or "iphone" or "ipad": return ControlGame(r) is { } buildGame ? ControlExport(buildGame, r.Flag("spaceOverride")) : NoGame;
+                    case "ios" or "iphone" or "ipad": return ControlGame(r) is { } buildGame ? ControlExport(buildGame, r.Flag("spaceOverride"), r.Flag("withoutShaders")) : NoGame;
                     case "mac" or "macos": return MacOnly("Mac 版导出");
                     case "android":   // 开关缺省开；只有作业层 androidDevices 明说关（S2A_ANDROID_EXPORT=0）才 409，探测失败不算关：serial = 出好装到哪台（s2armctl build <gid> android --serial）
                         if (!androidEnabled) await LoadAndroidPhonesAsync();
@@ -340,7 +353,7 @@ public sealed partial class EnvironmentWindow
                 var game = catalog?.Games.FirstOrDefault(g => g.Id == id && !g.Hidden);
                 return (task.GetProperty("operation").GetString(), game) switch
                 {
-                    ("ipa", { } g) => ControlExport(g),
+                    ("ipa", { } g) => ControlExport(g, withoutShaders: r.Flag("withoutShaders")),
                     ("install", { } g) => ControlInstall(g, AcceptFlags(r)),
                     _ => ControlReply.Bad("这条任务不能直接重试：照原样再发一次命令（keys / games 带路径）")
                 };

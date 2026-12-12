@@ -47,6 +47,8 @@
 "cheats.unnamed" = "Sans titre";
 "cheats.mac.settings" = "Réglages du jeu";
 "cheats.mac.empty" = "Ce jeu n'a aucun code de triche";
+"mouse.capture.hint.title" = "Souris capturée";
+"mouse.capture.hint.body" = "Déplacer la souris tourne la caméra ; appuyez sur Échap pour la libérer. Pour ne plus la capturer : Touches → Souris → Déplacer la souris, choisissez « Sans effet » (ce jeu uniquement).";
 "cheats.mac.readError" = "Impossible de lire les codes de triche";
 "common.cancel" = "Annuler";
 "common.delete" = "Supprimer";
