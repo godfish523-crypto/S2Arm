@@ -314,7 +314,7 @@ static void test_c1_prewarm_and_touch(void) {
     pass_fresh();
     g_big_arena_used = 0;
     g_buf_cpu_auto = 1;
-    g_buf_fail_bytes = 4 * 1024 * 1024;
+    g_buf_fail_bytes = 1 << 20;   // 零表一块 1 MiB（main #2830 起；原单块 4 MiB）
     CHECK(rp_draw_prewarm_c1() == 0);
     CHECK(rp_draw_test_c1_prewarmed() == 0);
     g_buf_fail_bytes = 0;

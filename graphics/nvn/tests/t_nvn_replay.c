@@ -14144,6 +14144,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--perf-gates")) {
         t_perf_gate();
         extern int rp_draw_same_force;
+        // 只量 draw_same 的环境读：索引缓冲同环境复用（nvk_misc_fast，main 已缺省开）自己也取一次环境，是它的正当开销，这里关掉它
+        const int misc_fast0 = g_flag_misc_fast; g_flag_misc_fast = 0;
         rp_draw_same_force = 0;
         g_same_env_reads = 0;
         t_draw();
@@ -14154,6 +14156,7 @@ int main(int argc, char **argv) {
         printf("draw_same=2: %u environment reads\n", g_same_env_reads);
         CHECK(g_same_env_reads > 0);
         rp_draw_same_force = -1;
+        g_flag_misc_fast = misc_fast0;
         t_perf_draw_flags();
         printf("perf gates: %d checks, %d failures\n", g_checks, g_fail);
         return g_fail != 0;
